@@ -13,6 +13,8 @@ Surkh is a local, single-user notebook for macOS, in the manner of Notion. It wo
 - **Files:** export a page as Markdown or the whole workspace as JSON. Import Markdown or a workspace backup.
 - **Menus:** Control-click opens context menus, because Blood's Mac window does not pass on right-clicks.
 
+**[surkh.saadhasnain.com](https://surkh.saadhasnain.com)**
+
 ## Download
 
 [Get the latest release](https://github.com/saadhsnain/surkh/releases/latest) for Macs with an Apple chip, macOS 15 or later. macOS blocks it the first time you open it; [the install guide](docs/INSTALL.md) shows how to allow it, with pictures.

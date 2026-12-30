@@ -1,0 +1,157 @@
+/// surkh.saadhasnain.com: one static page, written in Blood with blood-web. It ships no JavaScript.
+namespace site
+
+const ORIGIN: str = "https://surkh.saadhasnain.com"
+const REPO: str = "https://github.com/saadhsnain/surkh"
+const DOWNLOAD: str = "https://github.com/saadhsnain/surkh/releases/download/v0.1.0/Surkh-0.1.0-arm64.zip"
+const INSTALL: str = "https://github.com/saadhsnain/surkh/blob/main/docs/INSTALL.md"
+
+priv fn picture(src: str, alt: str, class: str, width: str, height: str, first: bool, mut v: web.View<()>) {
+    v.el("img", class: class) { v =>
+        v.attr("src", src)
+        v.attr("alt", alt)
+        v.attr("width", width)
+        v.attr("height", height)
+        if first { v.attr("fetchpriority", "high") } else { v.attr("loading", "lazy") }
+    }
+}
+
+priv fn download(note: str, mut v: web.View<()>) {
+    v.div(class: "cta") { v =>
+        v.link(DOWNLOAD, class: "button") { v => v.text("Download for Mac · 4.7 MB") }
+        v.p(class: "small") { v => v.text(note) }
+    }
+}
+
+priv fn size_row(name: str, size: str, class: str, mut v: web.View<()>) {
+    v.div(class: class) { v =>
+        v.span(class: "row__name") { v => v.text(name) }
+        v.span(class: "row__track") { v => v.span(class: "row__bar") { _ => } }
+        v.span(class: "row__size") { v => v.text(size) }
+    }
+}
+
+priv fn feature(title: str, body: str, src: str, alt: str, mut v: web.View<()>) {
+    v.section(class: "feature wrap") { v =>
+        v.div(class: "feature__words") { v =>
+            v.h2 { v => v.text(title) }
+            v.p { v => v.text(body) }
+        }
+        v.div(class: "frame") { v => picture(src, alt, "shot", "1200", "900", false, mut v) }
+    }
+}
+
+priv fn question(q: str, a: str, more: str, mut v: web.View<()>) {
+    v.el("details") { v =>
+        v.el("summary") { v => v.text(q) }
+        v.p { v => v.text(a) }
+        if !more.is_empty() { v.p { v => v.link(more) { v => v.text("See the three steps, with pictures") } } }
+    }
+}
+
+priv fn home(mut v: web.View<()>) {
+    v.header(class: "top wrap") { v =>
+        v.link("/", class: "mark", label: "Surkh home") { v =>
+            picture("/img/icon.png", "", "mark__icon", "32", "32", true, mut v)
+            v.span { v => v.text("Surkh") }
+        }
+        v.nav { v =>
+            v.link(REPO) { v => v.text("GitHub") }
+            v.link(DOWNLOAD, class: "button button--small") { v => v.text("Download") }
+        }
+    }
+    v.main { v =>
+        v.section(class: "hero wrap") { v =>
+            v.h1 { v => v.text("A whole notebook in 4.7 MB.") }
+            v.p(class: "lead") { v => v.text("Pages, to-dos and databases on your Mac. No account, no internet, and no web browser hiding inside.") }
+            download("Free and open source. Apple silicon, macOS 15 or later.", mut v)
+            v.div(class: "frame") { v => picture("/img/table.webp", "Surkh showing a trip to Pakistan: a cover drawing of the Passu Cones above an itinerary table", "shot", "2360", "1480", true, mut v) }
+        }
+
+        v.section(class: "sizes") { v =>
+            v.div(class: "wrap") { v =>
+                v.h2 { v => v.text("Notes are small. Note apps got big.") }
+                v.div(class: "chart") { v =>
+                    size_row("Surkh", "8 MB", "row row--surkh", mut v)
+                    size_row("Notion", "260 MB", "row row--notion", mut v)
+                    size_row("Obsidian", "482 MB", "row row--obsidian", mut v)
+                }
+                v.p(class: "small") { v => v.text("Space each app takes once installed, measured on one Apple silicon Mac in December 2026: Surkh 0.1.0, Notion 7.48.0, Obsidian 1.12.4. The other two do more, including sync.") }
+            }
+        }
+
+        feature("Type / and keep writing.", "Headings, lists, to-dos, quotes, code, links and databases. Formatting shows as you type, so you never stare at symbols.", "/img/slash.webp", "The slash menu open on a page of recipes, listing the kinds of block", mut v)
+        feature("All your tasks, one list.", "Tick a box on any page, or gather them all in Tasks. Ticking it there ticks it on its page.", "/img/tasks.webp", "The Tasks screen with to-dos grouped by the page they came from", mut v)
+        feature("Easy at night.", "Light, dark, or whatever your Mac is set to.", "/img/dark.webp", "The same trip page in the dark look", mut v)
+
+        v.section(class: "yours wrap") { v =>
+            v.h2 { v => v.text("Your notes are one file, on your Mac.") }
+            v.p(class: "lead") { v => v.text("Surkh keeps a dated backup beside it. Export a page as Markdown, or everything as one file, and leave whenever you like.") }
+            v.code { v => v.text("~/Library/Application Support/Surkh/notebook.json") }
+            v.p(class: "small") { v => v.text("There is no sync, phone app or shared editing. If you need those, Surkh is the wrong notebook.") }
+        }
+
+        v.section(class: "blood") { v =>
+            v.div(class: "wrap") { v =>
+                v.h2 { v => v.text("Written in Blood.") }
+                v.p(class: "lead") { v => v.text("Blood is a new programming language from Anomaly. Every part of Surkh is written in it: no Electron, no web view. This page is written in Blood too, and sends your browser no JavaScript.") }
+                v.p { v =>
+                    v.link(REPO) { v => v.text("Read the code") }
+                    v.text(" · ")
+                    v.link("https://blood-lang.org/") { v => v.text("Meet Blood") }
+                }
+            }
+        }
+
+        v.section(class: "questions wrap") { v =>
+            v.h2 { v => v.text("Before you download") }
+            question("Why does my Mac warn me the first time?", "Surkh is not yet signed with a paid Apple developer account. You allow it once in System Settings, under Privacy & Security.", INSTALL, mut v)
+            question("Does it cost anything?", "No. It is free, and the code is open under the MIT licence.", "", mut v)
+            question("Can I bring my notes in?", "You can import Markdown files.", "", mut v)
+            question("Is there a Windows, iPhone or Android version?", "No. Surkh is for Macs with an Apple chip.", "", mut v)
+        }
+
+        v.section(class: "end") { v =>
+            picture("/img/surkh-urdu.svg", "Surkh written in Urdu", "urdu", "240", "160", false, mut v)
+            v.p { v => v.text("Surkh is Urdu for crimson. Made in Pakistan.") }
+            download("Apple silicon, macOS 15 or later.", mut v)
+            picture("/img/passu.webp", "Red woodblock drawing of the Passu Cones in Hunza", "passu", "2172", "584", false, mut v)
+        }
+    }
+    v.footer(class: "wrap") { v =>
+        v.span { v => v.text("Made by Saad Hasnain.") }
+        v.link(REPO) { v => v.text("Source on GitHub") }
+    }
+}
+
+priv fn run() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let site = web.build.Site.new("dist")
+    site.clean = true
+    site.origin = ORIGIN
+    site.public_dir = "public"
+    let css = site.add_asset("styles.css", "styles.css")?
+    let head = web.Head {
+        title: "Surkh: a whole Mac notebook in 4.7 MB"
+        description: "A small, offline notebook for macOS with pages, to-dos and databases. Free, open source, written in Blood."
+        canonical: site.canonical("/")
+        icons: web.Icons { svg: "/favicon.svg" }
+        color_scheme: "light"
+        theme_color: "#fbf3e8"
+        styles: [css.clone()]
+        preload_fonts: ["/fonts/SurkhSans-Regular.woff2", "/fonts/SurkhSans-SemiBold.woff2"]
+        social: web.Social { card: .LargeImage, site_name: "Surkh", image: site.canonical("/og.png"), image_width: 1200u32, image_height: 630u32, image_alt: "Surkh, a whole notebook in 4.7 MB" }
+    }
+    site.add_page("/", head) { v => home(mut v) }
+    let report = site.build()?
+    std.sys.Stdio.write_out(report.format_table())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch { e => {
+            std.sys.Stdio.eprintln("site build failed: $e")
+            return 1
+        } }
+        0
+    }
+}

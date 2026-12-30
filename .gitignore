@@ -2,3 +2,5 @@
 bin/
 dist/
 .DS_Store
+site/dist/
+site/build-site
