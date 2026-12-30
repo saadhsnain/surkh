@@ -1,7 +1,10 @@
-/// surkh.saadhasnain.com: one static page, written in Blood with blood-web. It ships no JavaScript.
+/// surkh.saadhasnain.com: one static page, written in Blood with blood-web. Its only script is analytics.
 namespace site
 
 const ORIGIN: str = "https://surkh.saadhasnain.com"
+/// Plausible on Wearhaus's own server: cookieless visit counts, outbound clicks and downloads.
+const ANALYTICS: str = "https://analytics.wearhaushq.com/js/pa-mSh04vszMPstUL4uwhyuY.js"
+const ANALYTICS_INIT: str = "window.plausible=window.plausible||function(){(plausible.q=plausible.q||[]).push(arguments)},plausible.init=plausible.init||function(i){plausible.o=i||{}};plausible.init()"
 const REPO: str = "https://github.com/saadhsnain/surkh"
 const DOWNLOAD: str = "https://github.com/saadhsnain/surkh/releases/download/v0.1.0/Surkh-0.1.0-arm64.zip"
 const INSTALL: str = "https://github.com/saadhsnain/surkh/blob/main/docs/INSTALL.md"
@@ -64,7 +67,8 @@ priv fn home(mut v: web.View<()>) {
         v.section(class: "hero wrap") { v =>
             v.h1 { v => v.text("A whole notebook in 4.7 MB.") }
             v.p(class: "lead") { v => v.text("Pages, to-dos and databases on your Mac. No account, no internet, and no web browser hiding inside.") }
-            download("Free and open source. Apple silicon, macOS 15 or later.", mut v)
+            download("Free and open source. Apple silicon, macOS 15 or later. Windows version coming soon.", mut v)
+            picture("/img/written-in-blood.svg", "Written in Blood!", "stamp", "400", "290", true, mut v)
             v.div(class: "frame") { v => picture("/img/table.webp", "Surkh showing a trip to Pakistan: a cover drawing of the Passu Cones above an itinerary table", "shot", "2360", "1480", true, mut v) }
         }
 
@@ -94,7 +98,7 @@ priv fn home(mut v: web.View<()>) {
         v.section(class: "blood") { v =>
             v.div(class: "wrap") { v =>
                 v.h2 { v => v.text("Written in Blood.") }
-                v.p(class: "lead") { v => v.text("Blood is a new programming language from Anomaly. Every part of Surkh is written in it: no Electron, no web view. This page is written in Blood too, and sends your browser no JavaScript.") }
+                v.p(class: "lead") { v => v.text("Blood is a new programming language from Anomaly. Every part of Surkh is written in it: no Electron, no web view. This page is written in Blood too.") }
                 v.p { v =>
                     v.link(REPO) { v => v.text("Read the code") }
                     v.text(" · ")
@@ -103,12 +107,18 @@ priv fn home(mut v: web.View<()>) {
             }
         }
 
+        v.section(class: "next wrap") { v =>
+            v.h2 { v => v.text("Windows is coming soon.") }
+            v.p(class: "lead") { v => v.text("Surkh is still being built. If you write code, send a pull request: fixes and features are welcome.") }
+            v.link("$REPO/pulls", class: "button") { v => v.text("Contribute on GitHub") }
+        }
+
         v.section(class: "questions wrap") { v =>
             v.h2 { v => v.text("Before you download") }
             question("Why does my Mac warn me the first time?", "Surkh is not yet signed with a paid Apple developer account. You allow it once in System Settings, under Privacy & Security.", INSTALL, mut v)
             question("Does it cost anything?", "No. It is free, and the code is open under the MIT licence.", "", mut v)
             question("Can I bring my notes in?", "You can import Markdown files.", "", mut v)
-            question("Is there a Windows, iPhone or Android version?", "No. Surkh is for Macs with an Apple chip.", "", mut v)
+            question("Is there a Windows, iPhone or Android version?", "A Windows version is coming soon. Today Surkh runs on Macs with an Apple chip. There is no iPhone or Android version.", "", mut v)
         }
 
         v.section(class: "end") { v =>
@@ -119,7 +129,12 @@ priv fn home(mut v: web.View<()>) {
         }
     }
     v.footer(class: "wrap") { v =>
-        v.span { v => v.text("Made by Saad Hasnain.") }
+        v.span { v =>
+            v.text("Made by ")
+            v.link("https://saadhasnain.com/") { v => v.text("Saad Hasnain") }
+            v.text(".")
+        }
+        v.link("https://sarhad.digital/", class: "sarhad", label: "Sarhad") { v => picture("/img/sarhad.svg", "Sarhad", "sarhad__logo", "597", "120", false, mut v) }
         v.link(REPO) { v => v.text("Source on GitHub") }
     }
 }
@@ -130,7 +145,11 @@ priv fn run() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError 
     site.origin = ORIGIN
     site.public_dir = "public"
     let css = site.add_asset("styles.css", "styles.css")?
+    let tags: Vec<web.Head.Tag> = []
+    tags.push(web.Head.Tag.script(ANALYTICS, false).attr("async", ""))
+    tags.push(web.Head.Tag { kind: "script", attrs: [], body: ANALYTICS_INIT })
     let head = web.Head {
+        more: tags
         title: "Surkh: a whole Mac notebook in 4.7 MB"
         description: "A small, offline notebook for macOS with pages, to-dos and databases. Free, open source, written in Blood."
         canonical: site.canonical("/")
@@ -139,7 +158,7 @@ priv fn run() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError 
         theme_color: "#fbf3e8"
         styles: [css.clone()]
         preload_fonts: ["/fonts/SurkhSans-Regular.woff2", "/fonts/SurkhSans-SemiBold.woff2"]
-        social: web.Social { card: .LargeImage, site_name: "Surkh", image: site.canonical("/og.png"), image_width: 1200u32, image_height: 630u32, image_alt: "Surkh, a whole notebook in 4.7 MB" }
+        social: web.Social { card: .LargeImage, site_name: "Surkh", image: site.canonical("/og.jpg"), image_width: 1200u32, image_height: 630u32, image_alt: "Surkh, a whole notebook in 4.7 MB" }
     }
     site.add_page("/", head) { v => home(mut v) }
     let report = site.build()?

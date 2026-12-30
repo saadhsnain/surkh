@@ -1,6 +1,6 @@
 # surkh.saadhasnain.com
 
-The landing page, written in Blood with [blood-web](https://github.com/anomalyco/blood-web). One static page, no JavaScript.
+The landing page, written in Blood with [blood-web](https://github.com/anomalyco/blood-web). One static page whose only script is Plausible analytics.
 
 ```sh
 ./build.sh    # dist/

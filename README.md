@@ -30,6 +30,10 @@ open dist/Surkh.app
 
 `AGENTS.md` describes the code and how to test it off screen.
 
+## Contribute
+
+A Windows version is coming soon, and development continues. Pull requests are welcome: fork the repository, make your change, run the tests and open a pull request.
+
 ## Storage
 
 The workspace is `~/Library/Application Support/Surkh/notebook.json`, saved atomically, with dated backups beside it. There is no sync.
