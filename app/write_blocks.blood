@@ -1,0 +1,590 @@
+/// The page's text as lines and blocks, and the edits that move, copy, remove and convert whole blocks.
+/// Everything here works on bytes only, so that the Markdown stays valid however it is shown.
+namespace surkh
+
+/// What a line begins.
+@derive(Copy, Eq, Show)
+pub enum Cls { Blank, Para, Heading, Rule, List, Quote, Table, Fence, Math }
+
+/// A block as inclusive line numbers. A list item inside its nested lines, which also make blocks of their own.
+@derive(Copy, Eq, Show)
+pub struct Unit { from: u64, to: u64, cls: Cls, indent: u64 }
+
+/// The text cut into lines. `eol` and `tail` put it together again.
+pub struct Lines { rows: Vec<str>, eol: str, tail: bool }
+
+pub fn Lines.of(text: str) -> Lines {
+    let rows: Vec<str> = []
+    for part in text.split("\n") { rows.push((part.strip_suffix("\r") ?? part).clone()) }
+    let tail = text.ends_with("\n")
+    if tail { rows.truncate(rows.len() - 1) }
+    if rows.is_empty() { rows.push("") }
+    Lines { rows, eol: if text.contains("\r\n") { "\r\n" } else { "\n" }, tail }
+}
+
+/// The same, with the empty last line as a row of its own when the cursor at byte `at` stands on it.
+pub fn Lines.around(text: str, at: u64) -> Lines {
+    let l = Lines.of(text)
+    if l.tail && at == text.len() {
+        l.rows.push("")
+        l.tail = false
+    }
+    l
+}
+
+pub fn Lines.text(l: Lines) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..l.rows.len() {
+        if i > 0 { out.push_str(l.eol) }
+        out.push_str(l.rows[i])
+    }
+    if l.tail && !(l.rows.len() == 1 && l.rows[0].is_empty()) { out.push_str(l.eol) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The byte where line `at` starts.
+pub fn Lines.start(l: Lines, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(at, l.rows.len()) { n += l.rows[i].len() + l.eol.len() }
+    n
+}
+
+/// The line that inside byte `at`.
+pub fn Lines.line_of(l: Lines, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..l.rows.len() {
+        n += l.rows[i].len() + l.eol.len()
+        if at < n { return i }
+    }
+    l.rows.len() - 1
+}
+
+/// How many columns of space a line starts with; a tab counts as four.
+pub fn indent_of(line: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == ' ' { n += 1 } else if line.byte(i) == '\t' { n += 4 } else { break }
+    }
+    n
+}
+
+priv fn lead_bytes(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// How long the list sign with its space is, at byte `i` of a line. Zero without one.
+priv fn list_sign(line: str, i: u64) -> u64 {
+    let j = i
+    while j < line.len() && std.text.is_ascii_digit(line.byte(j)) { j += 1 }
+    if j >= line.len() { return 0 }
+    let c = line.byte(j)
+    let ok = if j == i { c == '-' || c == '*' || c == '+' } else { j - i < 10 && (c == '.' || c == ')') }
+    if !ok { return 0 }
+    if j + 1 == line.len() { return j + 1 - i }
+    if line.byte(j + 1) == ' ' { j + 2 - i } else { 0 }
+}
+
+priv fn hashes(line: str, i: u64) -> u64 {
+    let j = i
+    while j < line.len() && line.byte(j) == '#' { j += 1 }
+    if j > i && j - i <= 6 && (j == line.len() || line.byte(j) == ' ') { j - i } else { 0 }
+}
+
+priv fn is_rule(t: str) -> bool {
+    if t.is_empty() { return false }
+    let c = t.byte(0)
+    if c != '-' && c != '*' && c != '_' { return false }
+    let n: u64 = 0
+    for i in 0..t.len() {
+        if t.byte(i) == c { n += 1 } else if t.byte(i) != ' ' && t.byte(i) != '\t' { return false }
+    }
+    n >= 3
+}
+
+pub fn class_of(line: str) -> Cls {
+    let i = lead_bytes(line)
+    if i == line.len() { return .Blank }
+    let t = line[i..].clone()
+    if t.starts_with("```") || t.starts_with("~~~") { return .Fence }
+    if t.starts_with("$$$$") { return .Math }
+    if hashes(line, i) > 0 { return .Heading }
+    if is_rule(t) { return .Rule }
+    if t.starts_with("|") { return .Table }
+    if t.starts_with(">") { return .Quote }
+    if list_sign(line, i) > 0 { return .List }
+    .Para
+}
+
+/// Whether the line closes what `open` opened.
+priv fn closes(open: str, line: str) -> bool {
+    let t = line.trim()
+    let o = open.trim()
+    if o.starts_with("$$$$") { return t.ends_with("$$$$") }
+    let mark = o[0..3].clone()
+    t.starts_with(mark) && t.replace(mark[0..1], "").is_empty()
+}
+
+/// The last line of the fence or formula that starts at `at`, and whether it is closed.
+priv fn fence_end(rows: Vec<str>, at: u64) -> (u64, bool) {
+    let first = rows[at].trim()
+    // `$$x$$` on one line is a whole formula.
+    if first.starts_with("$$$$") && first.len() > 3 && first.ends_with("$$$$") { return (at, true) }
+    for j in at + 1..rows.len() { if closes(rows[at], rows[j]) { return (j, true) } }
+    (rows.len() - 1, false)
+}
+
+/// Every block of the text, in order of their first lines.
+pub fn units_of(l: Lines) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let n = l.rows.len()
+    let i: u64 = 0
+    // Lines up to here belong to a list item, unless they start a block themselves.
+    let held: u64 = 0
+    while i < n {
+        let cls = class_of(l.rows[i])
+        let indent = indent_of(l.rows[i])
+        if cls == .Para && i < held {
+            i += 1
+            continue
+        }
+        let to = i
+        match cls {
+            .Fence | .Math => { to = fence_end(l.rows, i).0 }
+            .Table | .Quote => { while to + 1 < n && class_of(l.rows[to + 1]) == cls { to += 1 } }
+            .List => {
+                while to + 1 < n && class_of(l.rows[to + 1]) != .Blank && indent_of(l.rows[to + 1]) > indent { to += 1 }
+                held = std.num.max(held, to + 1)
+            }
+            _ => ()
+        }
+        if cls != .Blank { out.push(Unit { from: i, to, cls, indent }) }
+        i = if cls == .List { i + 1 } else { to + 1 }
+    }
+    out
+}
+
+/// The innermost block that inside a line. An empty line is a block of its own.
+pub fn unit_at(l: Lines, line: u64) -> Unit {
+    let found = Unit { from: line, to: line, cls: .Blank, indent: 0 }
+    for u in units_of(l) { if u.from <= line && line <= u.to { found = u } }
+    found
+}
+
+/// Whether Markdown would read `below` as a part of `above` without an empty line between them.
+pub fn needs_gap(above: Cls, below: Cls) -> bool {
+    match below {
+        // A rule under words makes them a heading.
+        .Rule => above == .Para
+        .Para => above == .Quote || above == .Table || above == .List
+        .Table => above == .Para || above == .List || above == .Quote || above == .Table
+        .Quote => above == .Quote
+        _ => false
+    }
+}
+
+/// The class a line has where it ends a block: a fence's closing line, and not a line of its code.
+priv fn end_class(l: Lines, at: u64) -> Cls {
+    let found = class_of(l.rows[at])
+    for u in units_of(l) {
+        if (u.cls == .Fence || u.cls == .Math) && u.from <= at && at <= u.to { found = u.cls }
+    }
+    found
+}
+
+/// Sets right the join before line `pos`: empty lines where Markdown needs them, and none doubled or at an end.
+/// `spaced` asks for one, as the blocks around were set apart. Returns how many lines were added (or removed).
+priv fn Lines.fix_seam(mut l: Lines, pos: u64, spaced: bool) -> i64 {
+    let top = std.num.min(pos, l.rows.len())
+    while top > 0 && class_of(l.rows[top - 1]) == .Blank { top -= 1 }
+    let bottom = std.num.min(pos, l.rows.len())
+    while bottom < l.rows.len() && class_of(l.rows[bottom]) == .Blank { bottom += 1 }
+    let have = bottom - top
+    let want: u64 = have
+    if top == 0 || bottom == l.rows.len() {
+        want = 0
+    } else {
+        let above = end_class(l, top - 1)
+        let below = class_of(l.rows[bottom])
+        let list = above == .List && below == .List
+        if have > 1 { want = 1 }
+        if want == 0 && (needs_gap(above, below) || (spaced && !list)) { want = 1 }
+    }
+    for _ in want..have {
+        try { let _ = l.rows.remove(top)? } catch { std.NotFound { .. } => break }
+    }
+    for _ in have..want { l.add(top, "") }
+    if l.rows.is_empty() { l.rows.push("") }
+    want.to_i64() - have.to_i64()
+}
+
+priv fn Lines.add(mut l: Lines, at: u64, row: str) {
+    try { l.rows.insert(std.num.min(at, l.rows.len()), row.clone())? } catch { std.NotFound { .. } => l.rows.push(row.clone()) }
+}
+
+priv fn shift_lines(at: u64, by: i64) -> u64 { std.num.max(at.to_i64() + by, 0).to_u64() }
+
+/// Empty lines are room between blocks, and there is nothing in them to move or copy.
+priv fn is_empty_run(l: Lines, from: u64, to: u64) -> bool {
+    for i in from..=to { if class_of(l.rows[i]) != .Blank { return false } }
+    true
+}
+
+/// Whether blank lines stand right before or after the block.
+priv fn is_spaced(l: Lines, from: u64, to: u64) -> bool {
+    (from > 1 && class_of(l.rows[from - 1]) == .Blank) || (to + 2 < l.rows.len() && class_of(l.rows[to + 1]) == .Blank)
+}
+
+/// The lines of a block, with a closing fence added when it has none: elsewhere it would swallow what follows.
+priv fn lift(l: Lines, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = [l.rows[i].clone() for i in from..=to]
+    for u in units_of(l) {
+        if (u.cls == .Fence || u.cls == .Math) && u.from >= from && u.to <= to && !fence_end(l.rows, u.from).1 {
+            out.push(if u.cls == .Math { "$$$$" } else { l.rows[u.from].trim()[0..3].clone() })
+        }
+    }
+    out
+}
+
+priv fn reindent(mut rows: Vec<str>, want: u64) {
+    if rows.is_empty() || class_of(rows[0]) != .List { return }
+    let have = indent_of(rows[0])
+    if have == want { return }
+    for i in 0..rows.len() {
+        if class_of(rows[i]) == .Blank { continue }
+        let line = rows[i].clone()
+        let lead = lead_bytes(line)
+        let n = if want > have { indent_of(line) + (want - have) } else { indent_of(line) - std.num.min(indent_of(line), have - want) }
+        let out = std.bytes.Bytes.new()
+        for _ in 0..n { out.push_str(" ") }
+        out.push_str(line[lead..])
+        rows[i] = std.text.from_utf8_lossy(out.view_of())
+    }
+}
+
+/// The number of a numbered item's line.
+priv fn number_of(line: str) -> Option<u64> {
+    let i = lead_bytes(line)
+    if list_sign(line, i) == 0 || !std.text.is_ascii_digit(line.byte(i)) { return .None }
+    let j = i
+    while j < line.len() && std.text.is_ascii_digit(line.byte(j)) { j += 1 }
+    .Some(try { std.num.parse_u64(line[i..j].clone())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 })
+}
+
+/// Counts the numbered lists that reach the lines `touched` again. `floor` is the number of an item that left, at
+/// an indentation: the list it was in starts no higher than it did.
+priv fn Lines.renumber(mut l: Lines, touched: Vec<u64>, floor: Option<(u64, u64)>) {
+    let done: Vec<bool> = [false for _ in 0..l.rows.len()]
+    for first in 0..l.rows.len() {
+        if done[first] || number_of(l.rows[first]) is .None { continue }
+        let depth = indent_of(l.rows[first])
+        let items: Vec<u64> = [first]
+        for j in first + 1..l.rows.len() {
+            if class_of(l.rows[j]) == .Blank { continue }
+            let d = indent_of(l.rows[j])
+            if d > depth { continue }
+            if d < depth || number_of(l.rows[j]) is .None { break }
+            items.push(j)
+        }
+        for i in items { done[i] = true }
+        let last = items[items.len() - 1]
+        let near = touched.any() { t => t + 1 >= first && t <= last + 1 }
+        if !near { continue }
+        let numbers = [number_of(l.rows[i]) ?? 1 for i in items]
+        let low = numbers[0]
+        let same = true
+        for n in numbers {
+            low = std.num.min(low, n)
+            if n != numbers[0] { same = false }
+        }
+        // A list that is all `1.` is left as it was written.
+        if same && numbers.len() > 2 { continue }
+        if floor is .Some(f) && f.0 == depth { low = std.num.min(low, f.1) }
+        for k in 0..items.len() {
+            let line = l.rows[items[k]].clone()
+            let i = lead_bytes(line)
+            let j = i
+            while j < line.len() && std.text.is_ascii_digit(line.byte(j)) { j += 1 }
+            l.rows[items[k]] = "${line[0..i]}${low + k}${line[j..]}"
+        }
+    }
+}
+
+priv fn number_floor(l: Lines, at: u64) -> Option<(u64, u64)> {
+    let n = number_of(l.rows[at]) ?? return .None
+    .Some((indent_of(l.rows[at]), n))
+}
+
+/// Whether the block at `from..=to` can go before line `slot`.
+pub fn can_move(from: u64, to: u64, slot: u64) -> bool { slot < from || slot > to + 1 }
+
+/// Puts the lines `from..=to` before line `slot`; a list item takes the indentation `indent`. Returns where the
+/// block starts now.
+pub fn move_lines(mut l: Lines, from: u64, to: u64, slot: u64, indent: u64) -> u64 {
+    if !can_move(from, to, slot) || to >= l.rows.len() || is_empty_run(l, from, to) { return from }
+    let spaced = is_spaced(l, from, to)
+    let floor = number_floor(l, from)
+    let block = lift(l, from, to)
+    reindent(mut block, indent)
+    let size = to - from + 1
+    for _ in 0..size { try { let _ = l.rows.remove(from)? } catch { std.NotFound { .. } => break } }
+    let at = std.num.min(if slot > to { slot - size } else { slot }, l.rows.len())
+    for i in 0..block.len() { l.add(at + i, block[i].clone()) }
+    // The join where the block left, then the two around it, from the bottom up so that places above stay.
+    let left = if from >= at { from + block.len() } else { from }
+    let n = block.len()
+    let first = at
+    if left > at + n { let _ = l.fix_seam(left, false) }
+    let _ = l.fix_seam(at + n, spaced)
+    let by = l.fix_seam(at, spaced)
+    first = shift_lines(first, by)
+    if left < at {
+        let gone = l.fix_seam(left, false)
+        first = shift_lines(first, gone)
+    }
+    l.renumber([first, first + n - 1, std.num.min(left, l.rows.len() - 1)], floor)
+    first
+}
+
+/// Removes the lines `from..=to`. Returns the line that follows, or the last one.
+pub fn delete_lines(mut l: Lines, from: u64, to: u64) -> u64 {
+    if to >= l.rows.len() { return from }
+    let floor = number_floor(l, from)
+    for _ in from..=to { try { let _ = l.rows.remove(from)? } catch { std.NotFound { .. } => break } }
+    if l.rows.is_empty() {
+        l.rows.push("")
+        l.tail = false
+        return 0
+    }
+    let by = l.fix_seam(from, false)
+    let at = std.num.min(shift_lines(from, by), l.rows.len() - 1)
+    while at + 1 < l.rows.len() && class_of(l.rows[at]) == .Blank { at += 1 }
+    l.renumber([at], floor)
+    at
+}
+
+/// Writes the block again behind itself. Returns where the copy starts.
+pub fn duplicate_lines(mut l: Lines, from: u64, to: u64) -> u64 {
+    if to >= l.rows.len() || is_empty_run(l, from, to) { return from }
+    let spaced = is_spaced(l, from, to)
+    let block = lift(l, from, to)
+    // An unclosed fence is closed where it stands, too.
+    for i in to - from + 1..block.len() { l.add(to + 1 + i - (to - from + 1), block[i].clone()) }
+    let at = from + block.len()
+    for i in 0..block.len() { l.add(at + i, block[i].clone()) }
+    let _ = l.fix_seam(at + block.len(), spaced)
+    let by = l.fix_seam(at, spaced)
+    let first = shift_lines(at, by)
+    l.renumber([first, first + block.len() - 1], .None)
+    first
+}
+
+/// Makes an empty line above line `from`, or below line `to`, for new text. Returns its number.
+pub fn open_line(mut l: Lines, from: u64, to: u64, above: bool) -> u64 {
+    let at = if above { from } else { std.num.min(to + 1, l.rows.len()) }
+    if l.rows.len() == 1 && l.rows[0].is_empty() { return 0 }
+    // An empty line that is there already will do.
+    if !above && at < l.rows.len() && l.rows[at].is_empty() && (at + 1 == l.rows.len() || class_of(l.rows[at + 1]) == .Blank) { return at }
+    l.add(at, "")
+    if at > 0 && class_of(l.rows[at - 1]) != .Blank && needs_gap(end_class(l, at - 1), .Para) {
+        l.add(at, "")
+        at += 1
+    }
+    if at + 1 < l.rows.len() && class_of(l.rows[at + 1]) != .Blank && needs_gap(.Para, class_of(l.rows[at + 1])) { l.add(at + 1, "") }
+    at
+}
+
+/// What a block can be made into.
+@derive(Copy, Eq, Show)
+pub enum Shape { Text, H1, H2, H3, Todo, Bullet, Number, Quote, Callout, Code, Divider, Table, Equation, Mermaid }
+
+/// A line without the list sign, task box and heading signs it starts with.
+pub fn bare_words(line: str) -> str {
+    let i = lead_bytes(line)
+    let sign = list_sign(line, i)
+    i += sign
+    if sign > 0 && i + 3 <= line.len() && line.byte(i) == '[' && line.byte(i + 2) == ']' && (i + 3 == line.len() || line.byte(i + 3) == ' ') { i = std.num.min(i + 4, line.len()) }
+    let h = hashes(line, i)
+    if h > 0 { i = std.num.min(i + h + 1, line.len()) }
+    line[i..].clone()
+}
+
+/// What the line is now, for the turn-into button.
+pub fn shape_of(line: str) -> Shape {
+    let i = lead_bytes(line)
+    match class_of(line) {
+        .Heading => { let h = hashes(line, i)
+            if h == 1 { .H1 } else if h == 2 { .H2 } else { .H3 } }
+        .List => {
+            if std.text.is_ascii_digit(line.byte(i)) { return .Number }
+            let at = i + 2
+            if at + 2 < line.len() && line.byte(at) == '[' && line.byte(at + 2) == ']' { .Todo } else { .Bullet }
+        }
+        .Quote => if line.contains("[!") { .Callout } else { .Quote }
+        .Fence => .Code
+        .Math => .Equation
+        .Table => .Table
+        .Rule => .Divider
+        _ => .Text
+    }
+}
+
+priv fn quoted(line: str) -> str {
+    let t = line[lead_bytes(line)..].clone()
+    let rest = t.strip_prefix(">") ?? t
+    (rest.strip_prefix(" ") ?? rest).clone()
+}
+
+/// The words of a block, without what made it the kind it was, and the lines nested in it.
+priv fn words_of(l: Lines, from: u64, to: u64) -> (Vec<str>, Vec<str>) {
+    let words: Vec<str> = []
+    let under: Vec<str> = []
+    match class_of(l.rows[from]) {
+        .Fence | .Math => {
+            let first = l.rows[from].trim()
+            if from == to && first.len() > 3 && first.ends_with("$$$$") { words.push(first[2..first.len() - 2].clone()) } else {
+                let closed = to > from && closes(l.rows[from], l.rows[to])
+                for i in from + 1..=to { if !(closed && i == to) { words.push(l.rows[i].clone()) } }
+            }
+        }
+        .Quote => {
+            for i in from..=to {
+                let line = quoted(l.rows[i])
+                if i == from && line.starts_with("[!") {
+                    // The title of a callout is words; its type is not.
+                    let at: u64 = 0
+                    while at < line.len() && line.byte(at) != ']' { at += 1 }
+                    at = std.num.min(at + 1, line.len())
+                    while at < line.len() && (line.byte(at) == '-' || line.byte(at) == '+' || line.byte(at) == ' ') { at += 1 }
+                    if at < line.len() { words.push(line[at..].clone()) }
+                } else { words.push(line) }
+            }
+        }
+        .Table => { for i in from..=to { words.push(l.rows[i].clone()) } }
+        .Rule => ()
+        _ => {
+            words.push(bare_words(l.rows[from]))
+            for i in from + 1..=to { under.push(l.rows[i].clone()) }
+        }
+    }
+    if words.is_empty() { words.push("") }
+    (words, under)
+}
+
+/// Turns the block `from..=to` into another kind. Returns the line and byte in it where the cursor belongs.
+pub fn convert(mut l: Lines, from: u64, to: u64, shape: Shape) -> (u64, u64) {
+    let (words, under) = words_of(l, from, to)
+    let was = shape_of(l.rows[from])
+    let listed = shape == .Todo || shape == .Bullet || shape == .Number
+    let lead = if listed && class_of(l.rows[from]) == .List { l.rows[from][0..lead_bytes(l.rows[from])].clone() } else { "" }
+    let out: Vec<str> = []
+    // Where the cursor goes, counted from the first new line.
+    let caret: (u64, u64) = (0, 0)
+    let filled = !(words.len() == 1 && words[0].is_empty())
+    match shape {
+        .Text | .H1 | .H2 | .H3 | .Todo | .Bullet | .Number => {
+            let sign = match shape {
+                .H1 => "# "
+                .H2 => "## "
+                .H3 => "### "
+                .Todo => if was == .Todo && l.rows[from].contains("[x]") { "- [x] " } else { "- [ ] " }
+                .Bullet => "- "
+                .Number => "1. "
+                _ => ""
+            }
+            for w in words {
+                if w.is_empty() && filled { out.push("") }
+                else { out.push("$lead$sign${if shape == .Text { w.clone() } else { bare_words(w) }}") }
+            }
+            let at = out.len() - 1
+            caret = (at, out[at].len())
+        }
+        .Quote | .Callout => {
+            if shape == .Callout { out.push("> [!note]") }
+            for w in words { out.push("> $w") }
+            let at = out.len() - 1
+            caret = (at, out[at].len())
+        }
+        .Code | .Equation => {
+            out.push(if shape == .Code { "```" } else { "$$$$" })
+            for w in words { out.push(w.clone()) }
+            caret = (words.len(), words[words.len() - 1].len())
+            out.push(if shape == .Code { "```" } else { "$$$$" })
+        }
+        .Divider => {
+            if filled {
+                for w in words { out.push(w.clone()) }
+                out.push("")
+            }
+            out.push("---")
+            out.push("")
+            caret = (out.len() - 1, 0)
+        }
+        .Table => {
+            let head = if filled { words[0].replace("|", "\\|") } else { "Column" }
+            out.push("| $head | Column |")
+            out.push("| --- | --- |")
+            out.push("|  |  |")
+            caret = (0, 2 + head.len())
+        }
+        .Mermaid => {
+            if filled {
+                for w in words { out.push(w.clone()) }
+                out.push("")
+            }
+            out.push("```mermaid")
+            out.push("graph TD")
+            out.push("  A[Start] --> B[Finish]")
+            caret = (out.len() - 1, out[out.len() - 1].len())
+            out.push("```")
+        }
+    }
+    if !under.is_empty() {
+        // Nested lines stay nested under a list item; elsewhere they move out, or four spaces would make them code.
+        if !listed {
+            let shift = indent_of(under[0])
+            for u in mut under {
+                let n = indent_of(u)
+                let lead = lead_bytes(u)
+                let keep = n - std.num.min(n, shift)
+                let line = std.bytes.Bytes.new()
+                for _ in 0..keep { line.push_str(" ") }
+                line.push_str(u[lead..])
+                u = std.text.from_utf8_lossy(line.view_of())
+            }
+        }
+        for u in under { out.push(u.clone()) }
+    }
+    for _ in from..=to { try { let _ = l.rows.remove(from)? } catch { std.NotFound { .. } => break } }
+    let n = out.len()
+    for i in 0..n { l.add(from + i, out[i].clone()) }
+    let at = from + caret.0
+    // A divider and an empty last line keep the line after them for the cursor.
+    if shape != .Divider && from + n < l.rows.len() { let _ = l.fix_seam(from + n, false) }
+    if from > 0 {
+        let by = l.fix_seam(from, false)
+        at = shift_lines(at, by)
+    }
+    if shape == .Number { l.renumber([at], .None) }
+    (std.num.min(at, l.rows.len() - 1), caret.1)
+}
+
+/// Wraps several blocks into one quote, callout or piece of code. Returns the line and byte for the cursor.
+pub fn wrap_range(mut l: Lines, from: u64, to: u64, shape: Shape) -> (u64, u64) {
+    let out: Vec<str> = []
+    if shape == .Callout { out.push("> [!note]") }
+    if shape == .Code { out.push("```") }
+    for i in from..=to {
+        if shape == .Code { out.push(l.rows[i].clone()) } else { out.push("> ${l.rows[i]}") }
+    }
+    let at = out.len() - 1
+    let col = out[at].len()
+    if shape == .Code { out.push("```") }
+    for _ in from..=to { try { let _ = l.rows.remove(from)? } catch { std.NotFound { .. } => break } }
+    for i in 0..out.len() { l.add(from + i, out[i].clone()) }
+    let _ = l.fix_seam(from + out.len(), false)
+    let line = from + at
+    if from > 0 { line = shift_lines(line, l.fix_seam(from, false)) }
+    (std.num.min(line, l.rows.len() - 1), col)
+}

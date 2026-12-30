@@ -1,0 +1,223 @@
+namespace core
+
+@derive(std.Json)
+priv struct Page {
+    id: u64
+    title: str = ""
+    parent: u64 = 0
+    icon: str = "FileText"
+    cover: str = ""
+    body: str = ""
+    intro: str = ""
+    favorite: bool = false
+    trash: bool = false
+    table: str = ""
+    primary: str = "Name"
+    board: bool = false
+    stages: Vec<str> = ["Not started", "In progress", "Done"]
+    columns: Vec<str> = []
+    cells: Vec<str> = []
+    stage: str = ""
+    schema: Vec<Property> = []
+    tints: Vec<str> = []
+    views: Vec<View> = []
+    view: u64 = 0
+    next_prop: u64 = 1
+    created: u64 = 0
+    edited: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Request {
+    pages: Vec<Page>
+    op: str
+    id: u64 = 0
+    num: u64 = 0
+    value: str = ""
+    now: u64 = 0
+    floor: u64 = 1
+    filter: str = ""
+    order: str = ""
+}
+
+// Index the tree once. A trashed ancestor hides its branch without erasing
+// a child's independent trash flag.
+priv fn chain(pages: Vec<Page>, index: Map<u64, u64>, start: u64, target: u64) -> bool {
+    let id = start
+    for _ in 0..pages.len() {
+        if id == 0 { return false }
+        if id == target { return true }
+        let i = index.get(id) ?? return true
+        if target == 0 && pages[i].trash { return true }
+        id = pages[i].parent
+    }
+    id != 0
+}
+
+priv fn matches(p: Page, term: str) -> bool {
+    if term.is_empty() || std.text.lower(p.title).contains(term) { return true }
+    for cell in p.cells {
+        if std.text.lower(cell).contains(term) { return true }
+    }
+    std.text.lower(p.body).contains(term) || std.text.lower(p.intro).contains(term)
+        || std.text.lower(p.table).contains(term) || std.text.lower(p.stage).contains(term)
+}
+
+priv fn update(mut p: Page, op: str, value: str, num: u64) -> bool {
+    match op {
+        "body" => p.body = value.clone()
+        "intro" => p.intro = value.clone()
+        "title" => p.title = value.clone()
+        "icon" => p.icon = value.clone()
+        "cover" => p.cover = value.clone()
+        "favorite" => p.favorite = !p.favorite
+        "trash" => p.trash = true
+        "restore" => p.trash = false
+        "primary" => p.primary = value.clone()
+        "stage" => p.stage = value.clone()
+        "database" => {
+            if p.table.is_empty() {
+                p.columns = ["Notes"]
+            }
+            p.table = value.clone()
+        }
+        "column" => {
+            if num == p.columns.len() { p.columns.push(value.clone()) }
+            else if num < p.columns.len() { p.columns[num] = value.clone() }
+            else { return false }
+        }
+        "cell" => {
+            if num > 1024 { return false }
+            if p.cells.len() <= num {
+                p.cells.reserve(num + 1 - p.cells.len())
+                while p.cells.len() <= num { p.cells.push("") }
+            }
+            p.cells[num] = value.clone()
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn run(move r: Request) -> str {
+    let pages = move r.pages
+    let index = Map.new<u64, u64>()
+    let next = std.num.max(1u64, r.floor)
+    for j in 0..pages.len() {
+        let id = pages[j].id
+        if id == 0 || id >= 9007199254740991 || index.contains(id) { return "" }
+        index.insert(id, j)
+        next = std.num.max(next, id + 1)
+    }
+    if r.op == "load" {
+        for p in pages {
+            if chain(pages, index, p.parent, p.id) || p.stages.is_empty() { return "" }
+        }
+        normalise(mut pages)
+        return std.json.encode(pages)
+    }
+    if r.op == "search" {
+        let ids: Vec<u64> = []
+        let term = std.text.lower(r.value.trim())
+        for p in pages {
+            if !chain(pages, index, p.id, 0) && matches(p, term) { ids.push(p.id) }
+        }
+        return std.json.encode(ids)
+    }
+    if r.op == "create" {
+        if chain(pages, index, r.id, 0) { return "" }
+        let stage = if r.id == 0 { "" } else {
+            let k = index.get(r.id) ?? return ""
+            if pages[k].table.is_empty() { "" } else {
+                pages[k].stages.get_cloned(r.num) ?? return ""
+            }
+        }
+        pages.push(Page { id: next, parent: r.id, title: r.value.clone(), stage, edited: r.now, created: r.now })
+        return std.json.encode(pages)
+    }
+    let i = index.get(r.id) ?? return ""
+    if r.op == "rows" { return rows(pages, i, r.value) }
+    if r.op == "markdown" { return std.json.encode(markdown(pages[i], pages)) }
+    if r.op == "stage" {
+        let parent = index.get(pages[i].parent) ?? return ""
+        if !pages[parent].stages.contains(r.value) { return "" }
+    }
+    if r.op == "purge" {
+        if !pages[i].trash { return "" }
+        let keep: Vec<Page> = []
+        for p in pages {
+            if !chain(pages, index, p.id, r.id) { keep.push(p.clone()) }
+        }
+        return std.json.encode(keep)
+    }
+    if r.op == "duplicate" {
+        // Allocate IDs before copying so the parent can follow its children.
+        let copies = Map.new<u64, u64>()
+        copies.insert(r.id, next)
+        for p in pages {
+            if p.id != r.id && chain(pages, index, p.id, r.id) && !chain(pages, index, p.id, 0) {
+                copies.insert(p.id, next + copies.len())
+            }
+        }
+        let count = pages.len()
+        for j in 0..count {
+            let .Some(id) = copies.lookup(pages[j].id) else { continue }
+            let copy = pages[j].clone()
+            copy.id = id
+            for original in copies.keys_view() {
+                let target = copies.get(original) ?? return ""
+                copy.body = copy.body.replace("](#$original)", "](#$target)")
+                copy.intro = copy.intro.replace("](#$original)", "](#$target)")
+            }
+            copy.favorite = false
+            copy.edited = r.now
+            copy.created = r.now
+            if id == next { copy.title.push(" (copy)") }
+            else { copy.parent = copies.get(copy.parent) ?? return "" }
+            pages.push(move copy)
+        }
+    } else if r.op == "rename_stage" {
+        if !rename_stage(mut pages, i, r.num, r.value) { return "" }
+    } else if r.op == "kind" || r.op == "remove_column" || r.op == "duplicate_column" {
+        if !change_column(mut pages, i, r.op, r.num, r.value) { return "" }
+    } else if r.op == "choice" || r.op == "recolor" || r.op == "reorder" {
+        let ok = if r.order == "status" {
+            change_stage(mut pages, i, r.op, r.filter, r.value)
+        } else {
+            change_choice(mut pages, i, r.op, r.num, r.filter, r.value)
+        }
+        if !ok { return "" }
+    } else if r.op == "views" {
+        if pages[i].table.is_empty() || !set_views(mut pages[i], r.value, r.num) { return "" }
+    } else if r.op == "move" {
+        if chain(pages, index, r.num, r.id) || chain(pages, index, r.num, 0) { return "" }
+        if pages[i].parent != r.num {
+            if !pages[i].stage.is_empty() || !pages[i].cells.is_empty() { return "" }
+            pages[i].parent = r.num
+            if r.num != 0 {
+                let k = index.get(r.num) ?? return ""
+                if !pages[k].table.is_empty() { return "" }
+            }
+        }
+    } else if !update(mut pages[i], r.op, r.value, r.num) { return "" }
+    if r.op != "duplicate" { pages[i].edited = r.now }
+    normalise(mut pages)
+    std.json.encode(pages)
+}
+
+test "moves cannot create a cycle" {
+    let pages: Vec<Page> = [Page { id: 1 }, Page { id: 2, parent: 1 }]
+    assert run(Request { pages, op: "move", id: 1, num: 2 }).is_empty()
+}
+
+test "search respects trash and unicode" {
+    let pages: Vec<Page> = [Page { id: 1, trash: true }, Page { id: 2, parent: 1, body: "café" }, Page { id: 3, cells: ["Café"] }]
+    assert run(Request { pages, op: "search", value: "CAFÉ" }) == "[3]"
+}
+
+test "only trashed trees can be purged" {
+    let pages: Vec<Page> = [Page { id: 1 }, Page { id: 2, parent: 1 }]
+    assert run(Request { pages: pages.clone(), op: "purge", id: 1 }).is_empty()
+    pages[0].trash = true
+    assert run(Request { pages, op: "purge", id: 1 }) == "[]"
+}

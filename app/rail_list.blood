@@ -1,0 +1,49 @@
+/// A long list that only declares the lines in sight. Lines can be of different heights.
+namespace surkh
+
+/// `tops` has one more entry than there are lines: the last one is the height of them all.
+pub struct Stack { tops: Vec<f32> = [0.0], scroll: f32 = 0.0 }
+
+pub fn Stack.clear(mut s: Stack) { s.tops = [0.0] }
+
+pub fn Stack.push(mut s: Stack, height: f32) {
+    let last = s.tops[s.tops.len() - 1]
+    s.tops.push(last + height)
+}
+
+pub fn Stack.total(s: Stack) -> f32 { s.tops[s.tops.len() - 1] }
+
+/// How far the list is scrolled in a view `view` high.
+pub fn Stack.offset(s: Stack, view: f32) -> f32 { std.num.clamp(s.scroll, 0.0, std.num.max(s.total() - view, 0.0)) }
+
+pub fn Stack.scroll_by(mut s: Stack, dy: f32, view: f32) { s.scroll = std.num.clamp(s.offset(view) + dy, 0.0, std.num.max(s.total() - view, 0.0)) }
+
+/// Scrolls just far enough to see line `at`.
+pub fn Stack.reveal(mut s: Stack, at: u64, view: f32) {
+    if at + 1 >= s.tops.len() { return }
+    let off = s.offset(view)
+    if s.tops[at] < off { s.scroll = s.tops[at] }
+    else if s.tops[at + 1] > off + view { s.scroll = s.tops[at + 1] - view }
+    else { s.scroll = off }
+}
+
+/// The line at height `y` of the content.
+pub fn Stack.line_at(s: Stack, y: f32) -> Option<u64> {
+    if y < 0.0 || y >= s.total() { return .None }
+    let (lo, hi) = (0u64, s.tops.len() - 1)
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.tops[mid] <= y { lo = mid } else { hi = mid }
+    }
+    .Some(lo)
+}
+
+/// The lines to declare, for `v.list`.
+pub fn Stack.shown(s: Stack, view: f32) -> ui.ListAt {
+    let count = s.tops.len() - 1
+    let off = s.offset(view)
+    let first = s.line_at(off) ?? 0
+    let end = first
+    while end < count && s.tops[end] < off + view { end += 1 }
+    ui.ListAt { first, end, anchor: first, top: s.tops[first] - off, sticky: .None, count }
+}

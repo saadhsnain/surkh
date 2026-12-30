@@ -1,0 +1,56 @@
+#!/bin/sh
+# Builds, signs and notarizes Surkh, then publishes it as a GitHub release of the version in app/package.blood.
+# Needs a "Developer ID Application" certificate in the keychain, and notary credentials saved once with:
+#   xcrun notarytool store-credentials surkh-notary --apple-id <email> --team-id <team>
+# `./release-app --dry-run` stops after zipping an ad-hoc signed build under the hardened runtime.
+# `./release-app --unsigned` publishes that ad-hoc build; docs/INSTALL.md tells people how to open it.
+set -eu
+cd "$(dirname "$0")"
+dry=${1:-}
+profile=${NOTARY_PROFILE:-surkh-notary}
+version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' app/package.blood)
+app=dist/Surkh.app
+zip="dist/Surkh-$version-arm64.zip"
+
+# A release is built from what is on main.
+pushed() {
+    [ -z "$(git status --porcelain)" ] || { echo "Commit or stash your changes first." >&2; exit 1; }
+    git fetch -q origin
+    [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "Push main first: the release is tagged there." >&2; exit 1; }
+}
+publish() {
+    gh release create "v$version" "$zip" --target "$(git rev-parse HEAD)" --title "Surkh $version" --notes "$1"
+}
+
+if [ "$dry" = --dry-run ] || [ "$dry" = --unsigned ]; then
+    [ "$dry" = --unsigned ] && pushed
+    identity=-
+    stamp=--timestamp=none
+else
+    identity=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p' | head -1)
+    [ -n "$identity" ] || { echo "No Developer ID Application certificate in the keychain." >&2; exit 1; }
+    xcrun notarytool history --keychain-profile "$profile" >/dev/null || { echo "No notary credentials named $profile." >&2; exit 1; }
+    pushed
+    stamp=--timestamp
+fi
+
+./build-app
+codesign --force --options runtime "$stamp" --sign "$identity" "$app"
+codesign --verify --strict "$app"
+rm -f "$zip"
+ditto -c -k --keepParent "$app" "$zip"
+[ "$dry" = --dry-run ] && { echo "Dry run: $zip is not notarized and was not published."; exit 0; }
+if [ "$dry" = --unsigned ]; then
+    publish "For Apple silicon Macs on macOS 15 or later. Download the zip, then follow the [install steps](https://github.com/saadhsnain/surkh/blob/main/docs/INSTALL.md): macOS blocks the app the first time, because it is not yet signed by Apple."
+    exit 0
+fi
+
+result=$(xcrun notarytool submit "$zip" --keychain-profile "$profile" --wait)
+echo "$result"
+echo "$result" | grep -q 'status: Accepted' || { echo "Apple rejected the build: see notarytool log." >&2; exit 1; }
+xcrun stapler staple "$app"
+spctl --assess --type execute "$app"
+# Zipped again, so that the download carries the ticket.
+rm "$zip"
+ditto -c -k --keepParent "$app" "$zip"
+publish "For Apple silicon Macs on macOS 15 or later. Unzip and move Surkh to Applications."

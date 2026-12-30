@@ -1,0 +1,388 @@
+/// What opens over the database: the field over a cell, the menus and pickers, the settings panel and the question
+/// before a property is deleted.
+namespace surkh
+
+priv fn grid_msg(move m: GridMsg) -> Msg { .Grid { msg: m } }
+priv fn grid_do(move a: GridAct) -> Msg { .Grid { msg: .Do { act: a } } }
+priv fn grid_show(move pop: GridPop) -> Msg { .Grid { msg: .Show { pop, at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } } }
+
+priv fn grid_choice(text: str, which: Option<kit.Icon>, checked: bool, move m: Msg) -> kit.Item<Msg> {
+    let it = kit.item(text, move m)
+    it.icon = which
+    it.checked = checked
+    it
+}
+
+pub fn draw_grid_over(s: State, mut v: ui.View<Msg>) {
+    if s.grid.db == 0 || s.screen != .Page { return }
+    let window = ui.Size { w: s.width, h: s.height }
+    if s.grid.edit is .Some(e) { draw_edit(s, e.row, e.key, e.text, mut v) }
+    if s.grid.panel is .Some(side) { draw_panel(s, side, mut v) }
+    if s.grid.pop is .Some(pop) { draw_pop(s, pop, window, mut v) }
+    if !s.grid.doomed.is_empty() && s.prop(s.grid.doomed) is .Some(p) {
+        kit.confirm(mut v, "Delete property?", "${p.name} and its values in every row will be deleted.", "Delete", true, window, kit_look(s.look), grid_do(.Delete), grid_do(.AskDelete { key: "" }))
+    }
+}
+
+/// A field standing exactly where the value is.
+priv fn draw_edit(s: State, row: u64, key: str, text: str, mut v: ui.View<Msg>) {
+    let at = if row == 0 {
+        let (left, width) = s.column()
+        let (x, y) = s.main_origin()
+        let w = std.num.min(std.num.max(s.text_px(text, 22.0, .Bold) + 40.0, 220.0), width)
+        ui.Rect { x: x + left - 9.0, y: y + head_height(s) + s.grid_places().name - ui.engine.points(s.pane.reader.list.offset()), w, h: NAME_H + 2.0 }
+    } else {
+        let cell = s.cell_rect(row, key)
+        ui.Rect { x: cell.x, y: cell.y + 1.0, w: std.num.max(cell.w - 1.0, 140.0), h: std.num.min(cell.h - 2.0, 38.0) }
+    }
+    let look = kit_look(s.look)
+    let veil = v.style(ui.Style { overlay: true })
+    v.col("gridedit", ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: std.num.max(at.y, 0.0) }, style: veil }) { mut v =>
+        v.key(.Tab, ui.Mods {}, grid_msg(.Commit { step: .Right }))
+        v.key(.Tab, ui.Mods { shift: true }, grid_msg(.Commit { step: .Left }))
+        v.col("box", ui.Box { w: .Fixed(at.w) }) { mut v =>
+            let keys = kit.FieldKeys { enter: .Some(grid_msg(.Commit { step: .Down })), escape: .Some(grid_msg(.Cancel)) }
+            kit.field(mut v, "f", if row == 0 { "Database name" } else { "" }, text, .Fill, at.h, true, look, keys) { move t => grid_msg(.Typed { text: t }) }
+        }
+        v.on_input() { move e => match e.kind { .Down { .. } => .Take, _ => .Pass } }
+    }
+    v.on_input() { move e => match e.kind { .Down { .. } => .Take, .Up { .. } => .Send(grid_msg(.Away { x: e.x, y: e.y })), _ => .Pass } }
+}
+
+priv fn grid_name_filter(value: str, placeholder: str) -> kit.Filter<Msg> {
+    kit.Filter { value: value.clone(), placeholder: placeholder.clone(), typed: { move t => Msg.Grid { msg: .Typed { text: t } } }, up: grid_msg(.Typed { text: value.clone() }), down: grid_msg(.Typed { text: value.clone() }), enter: grid_msg(.Close) }
+}
+
+priv fn draw_pop(s: State, pop: GridPop, window: ui.Size, mut v: ui.View<Msg>) {
+    let look = kit_look(s.look)
+    let at = s.grid.at
+    let close = grid_msg(.Close)
+    let items: Vec<kit.Item<Msg>> = []
+    let filter: Option<kit.Filter<Msg>> = .None
+    let width: f32 = 220.0
+    match pop {
+        .ViewMenu => {
+            filter = .Some(grid_name_filter(s.grid.typed, "View name"))
+            items.push(grid_choice("Duplicate view", .Some(.Copy), false, grid_do(.CopyView)))
+            if s.grid.sheet.views.len() > 1 {
+                let it = grid_choice("Delete view", .Some(.Trash2), false, grid_do(.DeleteView))
+                it.danger = true
+                items.push(it)
+            }
+        }
+        .AddView => {
+            width = 180.0
+            items.push(grid_choice("Table view", .Some(.Table2), false, grid_do(.NewView { board: false })))
+            items.push(grid_choice("Board view", .Some(.Columns3), false, grid_do(.NewView { board: true })))
+        }
+        .RowMenu { row } => {
+            width = 190.0
+            items.push(grid_choice("Open", .Some(.Maximize2), false, .Go { id: row }))
+            items.push(grid_choice("Duplicate", .Some(.Copy), false, grid_do(.Duplicate { row })))
+            let it = grid_choice("Move to Trash", .Some(.Trash2), false, grid_do(.Trash { row }))
+            it.danger = true
+            items.push(it)
+        }
+        .Column { key } => {
+            let p = s.prop(key) ?? return
+            width = 236.0
+            grid_column_items(s, p, mut items)
+            if p.kind != "status" { filter = .Some(grid_name_filter(s.grid.typed, "Property name")) }
+        }
+        .Types { key } => {
+            let p = s.prop(key) ?? return
+            items.push(grid_choice("Back", .Some(.ArrowLeft), false, grid_show(.Column { key: key.clone() })))
+            items.push(kit.separator())
+            for (kind, label) in core.KINDS { items.push(grid_choice(label, .Some(grid_kind_icon(kind)), kind == p.kind, grid_do(.SetKind { key: key.clone(), kind: kind.clone() }))) }
+        }
+        .Totals { key } => {
+            let p = s.prop(key) ?? return
+            width = 200.0
+            items.push(grid_choice("None", .None, p.func.is_empty(), grid_do(.SetTotal { key: key.clone(), func: "" })))
+            for (func, label) in core.totals_for(p.kind) { items.push(grid_choice(label, .None, func == p.func, grid_do(.SetTotal { key: key.clone(), func: func.clone() }))) }
+        }
+        .NewProp { .. } => {
+            let name = grid_name_filter(s.grid.typed, "Property name")
+            // Enter takes the first type.
+            name.enter = grid_do(.AddProperty { kind: "text" })
+            filter = .Some(move name)
+            items.push(kit.heading("Type"))
+            for (kind, label) in core.KINDS { items.push(grid_choice(label, .Some(grid_kind_icon(kind)), false, grid_do(.AddProperty { kind: kind.clone() }))) }
+        }
+        .Choose { what, rule } => {
+            width = 200.0
+            grid_choose_items(s, what, rule, mut items)
+        }
+        .Picker { row, key } => {
+            draw_picker(s, row, key, window, mut v)
+            return
+        }
+        .Options { key } => {
+            draw_options(s, key, window, mut v)
+            return
+        }
+        .Calendar { row, key, year, month } => {
+            draw_calendar(s, row, key, year, month, window, mut v)
+            return
+        }
+    }
+    // A menu too tall for either side of what opened it lies over it, so that none of it is cut off.
+    let tall = kit.menu_height(items, filter is .Some(_))
+    let fits = tall + 24.0 <= window.h
+    if fits && at.y + at.h + tall + 14.0 > window.h && at.y < tall + 14.0 { at = ui.Rect { x: at.x, y: window.h - tall - 20.0, w: at.w, h: 0.0 } }
+    kit.menu(mut v, "gridpop", at, width, window, look, move items, .None, move filter, move close)
+}
+
+priv fn grid_column_items(s: State, p: core.Prop, mut items: Vec<kit.Item<Msg>>) {
+    let key = p.key.clone()
+    let property = p.at != core.NONE
+    if property {
+        let it = grid_choice("Type", .Some(grid_kind_icon(p.kind)), false, grid_show(.Types { key: key.clone() }))
+        it.hint = core.kind_label(p.kind)
+        items.push(it)
+    }
+    if core.has_options(p.kind) { items.push(grid_choice("Edit options", .Some(.List), false, grid_show(.Options { key: key.clone() }))) }
+    if p.kind == "title" { items.push(grid_choice("Show page icon", .Some(.FileText), !s.grid.sheet.plain, grid_do(.Plain))) }
+    if !items.is_empty() { items.push(kit.separator()) }
+    items.push(grid_choice("Filter", .Some(.ListFilter), false, grid_do(.Filter { key: key.clone() })))
+    items.push(grid_choice("Sort ascending", .Some(.ArrowUp), false, grid_do(.Sort { key: key.clone(), desc: false })))
+    items.push(grid_choice("Sort descending", .Some(.ArrowDown), false, grid_do(.Sort { key: key.clone(), desc: true })))
+    if core.groupable(p.kind) { items.push(grid_choice(if s.grid.sheet.group == key { "Stop grouping" } else { "Group" }, .Some(.Rows3), false, grid_do(.Group { key: key.clone() }))) }
+    items.push(grid_choice("Calculate", .Some(.Sigma), false, grid_show(.Totals { key: key.clone() })))
+    let last_frozen = ""
+    let shown: Vec<str> = []
+    for q in s.grid.sheet.props {
+        if q.frozen { last_frozen = q.key.clone() }
+        if !q.hidden { shown.push(q.key.clone()) }
+    }
+    items.push(grid_choice(if last_frozen == key { "Unfreeze" } else { "Freeze up to here" }, .Some(.Pin), false, grid_do(.Freeze { key: key.clone() })))
+    items.push(grid_choice("Wrap content", .Some(.WrapText), p.wrap, grid_do(.Wrap { key: key.clone() })))
+    if p.kind != "title" { items.push(grid_choice("Hide in view", .Some(.EyeOff), false, grid_do(.Hide { key: key.clone() }))) }
+    items.push(kit.separator())
+    items.push(grid_choice("Insert left", .Some(.ArrowLeftToLine), false, grid_show(.NewProp { beside: key.clone(), after: false })))
+    items.push(grid_choice("Insert right", .Some(.ArrowRightToLine), false, grid_show(.NewProp { beside: key.clone(), after: true })))
+    let at = shown.find_index({ k => k == key }) ?? 0
+    if at > 0 { items.push(grid_choice("Move left", .Some(.ArrowLeft), false, grid_do(.Move { key: key.clone(), target: shown[at - 1].clone(), after: false }))) }
+    if at + 1 < shown.len() { items.push(grid_choice("Move right", .Some(.ArrowRight), false, grid_do(.Move { key: key.clone(), target: shown[at + 1].clone(), after: true }))) }
+    if property {
+        items.push(kit.separator())
+        items.push(grid_choice("Duplicate property", .Some(.Copy), false, grid_do(.CopyProperty { key: key.clone() })))
+        let it = grid_choice("Delete property", .Some(.Trash2), false, grid_do(.AskDelete { key: key.clone() }))
+        it.danger = true
+        items.push(it)
+    }
+}
+
+priv fn grid_set(what: GridPick, rule: u64, value: str) -> Msg { grid_do(.Rule { what, at: rule, value: value.clone() }) }
+
+/// The choices of a dropdown in the filter and sort panels.
+priv fn grid_choose_items(s: State, what: GridPick, rule: u64, mut items: Vec<kit.Item<Msg>>) {
+    match what {
+        .FilterKey | .SortKey => {
+            let now = if what == .SortKey { match s.grid.sheet.sorts.get_view(rule) { .Some(o) => o.key.clone(), .None => "" } }
+                else { match s.grid.sheet.filters.get_view(rule) { .Some(f) => f.key.clone(), .None => "" } }
+            for p in s.grid.sheet.props { items.push(grid_choice(p.name, .Some(grid_kind_icon(p.kind)), p.key == now, grid_set(what, rule, p.key))) }
+        }
+        .SortDir => {
+            let desc = match s.grid.sheet.sorts.get_view(rule) { .Some(o) => o.desc, .None => false }
+            items.push(grid_choice("Ascending", .Some(.ArrowUp), !desc, grid_set(what, rule, "asc")))
+            items.push(grid_choice("Descending", .Some(.ArrowDown), desc, grid_set(what, rule, "desc")))
+        }
+        .FilterOp => {
+            let f = s.grid.sheet.filters.get_view(rule) ?? return
+            let p = s.prop(f.key) ?? return
+            for (op, words) in core.operators(p.kind) { items.push(grid_choice(words, .None, op == f.op, grid_set(what, rule, op))) }
+        }
+        .FilterValue => {
+            let f = s.grid.sheet.filters.get_view(rule) ?? return
+            let p = s.prop(f.key) ?? return
+            for o in p.options { items.push(grid_choice(o.name, .None, o.name == f.value, grid_set(what, rule, o.name))) }
+        }
+    }
+}
+
+priv fn grid_popover(s: State, width: f32, height: f32, window: ui.Size, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    // The kit's box is a column; what stands in it here is placed by hand.
+    kit.popover(mut v, "gridpop", s.grid.at, width, height, window, kit_look(s.look), grid_msg(.Close)) { mut v =>
+        v.stack("free", ui.Box { h: .Fill }) { mut v => body(mut v) }
+    }
+}
+
+/// A line of a popover that is pressed as a whole.
+priv fn grid_line(s: State, key: str, name: str, y: f32, w: f32, move m: Msg, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    grid_put(mut v, key, grid_at(6.0, y, w - 12.0, 30.0), ui.Style { radius: 5.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+        body(mut v)
+        grid_click(mut v, w - 12.0, 30.0, name, m.clone())
+    }
+}
+
+/// `body` scrolls inside `at` when it is taller.
+priv fn grid_scroll(mut v: ui.View<Msg>, at: ui.Rect, tall: f32, body: |mut ui.View<Msg>| -> ()) {
+    grid_put(mut v, "list", at, ui.Style { clip_children: true }) { mut v =>
+        v.scroll("s", ui.Box { h: .Fill }) { mut v => v.stack("lines", ui.Box { h: .Fixed(tall) }) { mut v => body(mut v) } }
+    }
+}
+
+priv fn draw_picker(s: State, row: u64, key: str, window: ui.Size, mut v: ui.View<Msg>) {
+    let p = s.prop(key) ?? return
+    let c = s.look.color
+    let wanted = s.grid.typed.trim().clone()
+    let low = std.text.lower(wanted)
+    let chosen = s.cell_value(row, key).split("\n")
+    let shown = [o.clone() for o in p.options if std.text.lower(o.name).contains(low)]
+    let exact = p.options.any({ o => o.name == wanted })
+    let creates = !wanted.is_empty() && !exact
+    let clears = p.kind != "status" && chosen.any({ x => !x.is_empty() })
+    let width: f32 = 240.0
+    let height = 46.0 + shown.len().to_f32() * 30.0 + (if creates { 30.0 } else { 0.0 }) + (if clears { 30.0 } else { 0.0 }) + 45.0
+    grid_popover(s, width, height, window, mut v) { mut v =>
+        grid_put(mut v, "field", grid_at(8.0, 8.0, width - 18.0, 32.0), ui.Style {}) { mut v => picker_field(s, row, shown, creates, mut v) }
+        let room = std.num.max(std.num.min(height, window.h - 18.0) - 48.0, 30.0)
+        grid_scroll(mut v, grid_at(0.0, 46.0, width - 2.0, room), height - 48.0) { mut v =>
+                let at: f32 = 0.0
+                for i in 0..shown.len() {
+                    let o = shown[i].clone()
+                    grid_line(s, "o$i", o.name, at, width - 2.0, grid_do(.Value { value: o.name.clone() }), mut v) { mut v =>
+                        let _ = kit.pill(mut v, 8.0, 4.5, o.name, o.color, kit_look(s.look))
+                        if chosen.any({ x => x == o.name }) { kit.icon(mut v, .Check, width - 42.0, 7.0, 16.0, rgb(c.ink), kit.STROKE) }
+                    }
+                    at += 30.0
+                }
+                if creates {
+                    grid_line(s, "create", "Create $wanted", at, width - 2.0, grid_do(.Create), mut v) { mut v =>
+                        kit.label(mut v, "Create “$wanted”", 32.0, 0.0, width - 50.0, 30.0, 13.5, rgb(c.ink), slot(.Body), .Left)
+                        kit.icon(mut v, .Plus, 9.0, 7.0, 16.0, rgb(c.soft), kit.STROKE)
+                    }
+                    at += 30.0
+                }
+                if clears {
+                    grid_line(s, "clear", "Clear", at, width - 2.0, grid_do(.Value { value: "" }), mut v) { mut v =>
+                        kit.label(mut v, "Clear", 32.0, 0.0, 120.0, 30.0, 13.5, rgb(c.ink), slot(.Body), .Left)
+                        kit.icon(mut v, .X, 9.0, 7.0, 16.0, rgb(c.soft), kit.STROKE)
+                    }
+                    at += 30.0
+                }
+                grid_put(mut v, "rule", grid_at(10.0, at + 4.0, width - 22.0, 1.0), ui.Style {}) { mut v => grid_fill(grid_at(0.0, 0.0, width - 22.0, 1.0), rgb(c.line), 0.0, mut v) }
+                grid_line(s, "edit", "Edit options", at + 9.0, width - 2.0, grid_show(.Options { key: key.clone() }), mut v) { mut v =>
+                    kit.label(mut v, "Edit options", 32.0, 0.0, 140.0, 30.0, 13.5, rgb(c.ink), slot(.Body), .Left)
+                    kit.icon(mut v, .List, 9.0, 7.0, 16.0, rgb(c.soft), kit.STROKE)
+                }
+        }
+    }
+}
+
+/// The search field of the picker: Enter takes the first choice, or makes the new one.
+priv fn picker_field(s: State, _row: u64, shown: Vec<core.Opt>, creates: bool, mut v: ui.View<Msg>) {
+    let enter: Option<Msg> = if grid_first_option(shown) is .Some(name) { .Some(grid_do(.Value { value: name })) } else if creates { .Some(grid_do(.Create)) } else { .None }
+    kit.field(mut v, "q", "Search or create…", s.grid.typed, .Fill, 32.0, true, kit_look(s.look), kit.FieldKeys { enter, escape: .Some(grid_msg(.Close)) }) { move text => Msg.Grid { msg: .Typed { text } } }
+}
+
+priv fn grid_first_option(shown: Vec<core.Opt>) -> Option<str> { if shown.is_empty() { .None } else { .Some(shown[0].name.clone()) } }
+
+priv fn grid_small(s: State, key: str, which: kit.Icon, name: str, x: f32, off: bool, move m: Msg, mut v: ui.View<Msg>) {
+    grid_put(mut v, key, grid_at(x, 2.0, 26.0, 28.0), ui.Style { radius: 5.0, hover_bg: if off { .None } else { .Some(hover_tint(s.look)) }, opacity: if off { 0.35 } else { 1.0 } }) { mut v =>
+        kit.icon(mut v, which, 5.5, 6.5, 15.0, rgb(s.look.color.muted), kit.STROKE)
+        if !off { grid_click(mut v, 26.0, 28.0, name, m.clone()) }
+    }
+}
+
+priv fn grid_dot(s: State, x: f32, y: f32, color: str, chosen: bool, mut v: ui.View<Msg>) {
+    let t = kit.tint(color, s.look.dark)
+    let _ = v.paint_rect(ui.PaintRect { at: grid_at(x, y, 18.0, 18.0), fill: if chosen { t.dot } else { t.bg }, radius: 9.0, border_w: 2.0, border_color: t.dot })
+}
+
+priv fn draw_options(s: State, key: str, window: ui.Size, mut v: ui.View<Msg>) {
+    let p = s.prop(key) ?? return
+    let c = s.look.color
+    let width: f32 = 300.0
+    let n = p.options.len()
+    let open = p.options.any({ o => o.name == s.grid.palette })
+    let height = 40.0 + n.to_f32() * 36.0 + (if open { 32.0 } else { 0.0 }) + 50.0
+    let status = p.kind == "status"
+    grid_popover(s, width, height, window, mut v) { mut v =>
+        kit.label(mut v, "${p.name} options", 14.0, 8.0, width - 30.0, 26.0, 13.5, rgb(c.ink), slot(.Bold), .Left)
+        let room = std.num.max(std.num.min(height, window.h - 18.0) - 40.0, 30.0)
+        grid_scroll(mut v, grid_at(0.0, 38.0, width - 2.0, room), height - 40.0) { mut v =>
+                let y: f32 = 0.0
+                for i in 0..n {
+                    let o = p.options[i].clone()
+                    let text = match s.grid.renaming { .Some((old, t)) => if old == o.name { t.clone() } else { o.name.clone() }, .None => o.name.clone() }
+                    grid_put(mut v, "o$i", grid_at(8.0, y, width - 18.0, 32.0), ui.Style {}) { mut v =>
+                        grid_put(mut v, "swatch", grid_at(2.0, 4.0, 24.0, 24.0), ui.Style { radius: 12.0 }) { mut v =>
+                            grid_dot(s, 3.0, 3.0, o.color, false, mut v)
+                            grid_click(mut v, 24.0, 24.0, "Change colour", grid_do(.Palette { old: o.name.clone() }))
+                        }
+                        grid_put(mut v, "name", grid_at(32.0, 1.0, width - 140.0, 30.0), ui.Style {}) { mut v =>
+                            let old = o.name.clone()
+                            kit.field(mut v, "n", "Option name", text, .Fill, 30.0, true, kit_look(s.look), kit.FieldKeys { enter: .Some(grid_msg(.Commit { step: .Stay })), escape: .Some(grid_msg(.Close)) }) { move t => Msg.Grid { msg: .OptionTyped { old: old.clone(), text: t } } }
+                        }
+                        grid_small(s, "up", .ArrowUp, "Move up", width - 104.0, i == 0, grid_do(.Shift { old: o.name.clone(), down: false }), mut v)
+                        grid_small(s, "down", .ArrowDown, "Move down", width - 76.0, i + 1 == n, grid_do(.Shift { old: o.name.clone(), down: true }), mut v)
+                        grid_small(s, "drop", .Trash2, "Delete option", width - 48.0, status && n < 2, grid_do(.Drop { old: o.name.clone() }), mut v)
+                    }
+                    y += 36.0
+                    if s.grid.palette != o.name { continue }
+                    grid_put(mut v, "colors", grid_at(40.0, y, width - 50.0, 28.0), ui.Style {}) { mut v =>
+                        for k in 0..core.COLORS.len() {
+                            let color = core.COLORS[k].clone()
+                            grid_put(mut v, "c$k", grid_at(k.to_f32() * 28.0, 2.0, 24.0, 24.0), ui.Style { radius: 12.0 }) { mut v =>
+                                grid_dot(s, 3.0, 3.0, color, color == o.color, mut v)
+                                grid_click(mut v, 24.0, 24.0, color, grid_do(.Recolor { old: o.name.clone(), color: color.clone() }))
+                            }
+                        }
+                    }
+                    y += 32.0
+                }
+                grid_put(mut v, "add", grid_at(8.0, y + 6.0, width - 90.0, 30.0), ui.Style {}) { mut v =>
+                    kit.field(mut v, "q", "Add an option…", s.grid.typed, .Fill, 30.0, true, kit_look(s.look), kit.FieldKeys { enter: .Some(grid_do(.AddOption)), escape: .Some(grid_msg(.Close)) }) { move text => Msg.Grid { msg: .Typed { text } } }
+                }
+                grid_put(mut v, "addit", grid_at(width - 68.0, y + 6.0, 56.0, 30.0), ui.Style {}) { mut v =>
+                    kit.primary_button(mut v, "add", .None, "Add", kit_look(s.look), grid_do(.AddOption))
+                }
+        }
+    }
+}
+
+priv fn draw_calendar(s: State, row: u64, key: str, year: u64, month: u64, window: ui.Size, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let value = s.cell_value(row, key)
+    let today = day_of(s.wall_ms)
+    let first = core.days_of(year, month, 1)
+    let next = if month == 12 { core.days_of(year + 1, 1, 1) } else { core.days_of(year, month + 1, 1) }
+    let days = next - first
+    // Day 0 was a Thursday; weeks begin on Monday.
+    let lead = (first + 3) % 7
+    let width: f32 = 240.0
+    let height: f32 = 40.0 + 22.0 + 6.0 * 30.0 + 40.0
+    let back = if month == 1 { GridPop.Calendar { row, key: key.clone(), year: std.num.max(year, 1971u64) - 1, month: 12 } } else { GridPop.Calendar { row, key: key.clone(), year, month: month - 1 } }
+    let ahead = if month == 12 { GridPop.Calendar { row, key: key.clone(), year: year + 1, month: 1 } } else { GridPop.Calendar { row, key: key.clone(), year, month: month + 1 } }
+    grid_popover(s, width, height, window, mut v) { mut v =>
+        kit.label(mut v, "${core.MONTHS[month - 1]} $year", 16.0, 8.0, 140.0, 28.0, 13.5, rgb(c.ink), slot(.Bold), .Left)
+        let names: Vec<str> = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+        for i in 0..7u64 { kit.label(mut v, names[i], 15.0 + i.to_f32() * 30.0, 40.0, 30.0, 20.0, 11.5, rgb(c.muted), slot(.Body), .Center) }
+        grid_put(mut v, "back", grid_at(width - 70.0, 8.0, 28.0, 28.0), ui.Style { radius: 5.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+            kit.icon(mut v, .ChevronLeft, 6.0, 6.0, 16.0, rgb(c.soft), kit.STROKE)
+            grid_click(mut v, 28.0, 28.0, "Previous month", grid_show(back.clone()))
+        }
+        grid_put(mut v, "next", grid_at(width - 40.0, 8.0, 28.0, 28.0), ui.Style { radius: 5.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+            kit.icon(mut v, .ChevronRight, 6.0, 6.0, 16.0, rgb(c.soft), kit.STROKE)
+            grid_click(mut v, 28.0, 28.0, "Next month", grid_show(ahead.clone()))
+        }
+        for d in 0..days {
+            let k = lead + d
+            let stored = core.stored_date(year, month, d + 1)
+            let picked = stored == value
+            let at = grid_at(15.0 + (k % 7).to_f32() * 30.0, 62.0 + (k / 7).to_f32() * 30.0, 28.0, 28.0)
+            grid_put(mut v, "d$d", at, ui.Style { radius: 6.0, bg: if picked { .Some(rgb(c.button)) } else if stored == today { .Some(rgb(c.light)) } else { .None }, hover_bg: .Some(if picked { rgb(c.button) } else { hover_tint(s.look) }) }) { mut v =>
+                kit.label(mut v, "${d + 1}", 0.0, 0.0, 28.0, 28.0, 12.5, rgb(if picked { c.on_button } else { c.ink }), slot(.Body), .Center)
+                grid_click(mut v, 28.0, 28.0, stored, grid_do(.Value { value: stored.clone() }))
+            }
+        }
+        grid_put(mut v, "today", grid_at(10.0, height - 38.0, 70.0, 30.0), ui.Style {}) { mut v =>
+            kit.text_button(mut v, "today", .None, "Today", kit_look(s.look), grid_do(.Value { value: today.clone() }))
+        }
+        grid_put(mut v, "clear", grid_at(width - 72.0, height - 38.0, 62.0, 30.0), ui.Style {}) { mut v =>
+            kit.text_button(mut v, "clear", .None, "Clear", kit_look(s.look), grid_do(.Value { value: "" }))
+        }
+    }
+}

@@ -1,0 +1,107 @@
+namespace core
+
+priv fn book() -> Book {
+    let b = Book.load(r#"{"pages":[{"id":1,"title":"Trip","table":"Stops","primary":"City","columns":["Cost","Day","Tags","Done"],"stages":["Booked","Planning"]},{"id":2,"parent":1,"title":"Tokyo","cells":["1,200","2026-04-03","Food","true"]},{"id":3,"parent":1,"title":"Kyoto","cells":["300","2026-04-09","Food\nTemple"],"stage":"Planning"},{"id":4,"parent":1,"title":"Nara","cells":["90"]}]}"#) ?? Book {}
+    assert b.apply("load", 0, Change {})
+    let kinds: Vec<str> = ["number", "date", "multi", "checkbox"]
+    for n in 0..kinds.len() { assert b.apply("kind", 1, value: kinds[n].clone(), num: n) }
+    b
+}
+
+priv fn titles(s: Sheet) -> str {
+    let names = [r.values[s.props.find_index({ p => p.key == "title" }) ?? 0].clone() for r in s.rows]
+    std.text.join(names, ",")
+}
+
+priv fn column(s: Sheet, name: str) -> Prop {
+    s.props[s.props.find_index({ p => p.name == name }) ?? 0].clone()
+}
+
+priv fn sheet(b: Book) -> Sheet { b.sheet(1, "") ?? Sheet {} }
+
+test "the sheet shows properties in view order with options and spelled dates" {
+    let b = book()
+    let s = sheet(b)
+    assert [p.name.clone() for p in s.props] == ["City", "Cost", "Day", "Tags", "Done", "Status"]
+    assert titles(s) == "Tokyo,Kyoto,Nara"
+    assert s.rows[0].shown[2] == "3 Apr 2026" && s.rows[0].values[2] == "2026-04-03"
+    assert s.rows[1].shown[3] == "Food, Temple"
+    let tags = column(s, "Tags")
+    assert [o.name.clone() for o in tags.options] == ["Food", "Temple"]
+    assert tags.options[0].color == "green" && tags.options[1].color == "amber"
+    assert s.rows[0].values[5] == "Booked"
+}
+
+test "sorting, filtering, searching and totals follow the view" {
+    let b = book()
+    let cost = column(sheet(b), "Cost").key
+    b.set_sorts(1, [SortRule { key: cost.clone(), desc: false }])
+    assert titles(sheet(b)) == "Nara,Kyoto,Tokyo"
+    b.set_total(1, cost, "sum")
+    assert column(sheet(b), "Cost").sum == "1,590"
+    b.set_filters(1, [Filter { key: cost.clone(), op: "gt", value: "100" }, Filter { key: cost.clone(), op: "lt", value: "500" }])
+    assert titles(sheet(b)) == "Kyoto"
+    assert column(sheet(b), "Cost").sum == "300"
+    b.set_filters(1, [])
+    assert titles(b.sheet(1, "temple") ?? Sheet {}) == "Kyoto"
+}
+
+test "groups hold every row once, and a board groups by status" {
+    let b = book()
+    b.set_group(1, column(sheet(b), "Done").key)
+    let s = sheet(b)
+    assert [g.rows.len() for g in s.groups] == [1u64, 2]
+    b.set_group(1, "")
+    b.new_view(1, true)
+    let board = sheet(b)
+    assert board.board && board.group == "status"
+    assert [g.label.clone() for g in board.groups] == ["Booked", "Planning"]
+    assert [g.rows.len() for g in board.groups] == [2u64, 1]
+    assert board.views.len() == 2
+}
+
+test "a new row takes what the view asks for" {
+    let b = book()
+    let tags = column(sheet(b), "Tags").key
+    b.set_filters(1, [Filter { key: tags.clone(), op: "is", value: "Temple" }])
+    let id = b.new_row(1, .Some("Planning"), 0) ?? 0
+    assert id == 5
+    let s = sheet(b)
+    assert titles(s) == "Kyoto,"
+    b.set_filters(1, [])
+    let made = sheet(b).rows[3].clone()
+    assert made.values[3] == "Temple"
+}
+
+test "columns are added beside another, moved, frozen and hidden in the view only" {
+    let b = book()
+    let day = column(sheet(b), "Day").key
+    let key = b.add_property(1, "Notes", "text", day, false, 0)
+    assert [p.name.clone() for p in sheet(b).props] == ["City", "Cost", "Notes", "Day", "Tags", "Done", "Status"]
+    b.move_property(1, "status", key, false)
+    assert [p.name.clone() for p in sheet(b).props] == ["City", "Cost", "Status", "Notes", "Day", "Tags", "Done"]
+    b.freeze(1, "title")
+    b.toggle_hidden(1, key)
+    let s = sheet(b)
+    assert column(s, "City").frozen && !column(s, "Cost").frozen && column(s, "Notes").hidden
+    assert b.columns(1).len() == 5
+}
+
+test "renaming an option renames it in every row" {
+    let b = book()
+    assert b.option(1, "choice", false, 2, "Food", "Meals")
+    assert b.option(1, "recolor", true, 0, "Booked", "pink")
+    let s = sheet(b)
+    assert s.rows[0].values[3] == "Meals" && s.rows[1].values[3] == "Meals\nTemple"
+    assert column(s, "Status").options[0].color == "pink"
+}
+
+test "sums, shares and dates read as a person would write them" {
+    assert total("average", ["1", "2", ""]) == "1.5"
+    assert total("median", ["5", "1", "9", "3"]) == "4"
+    assert total("percent", ["a", "", "b"]) == "67%"
+    assert total("unique", ["a\nb", "b"]) == "2"
+    assert total("latest", ["2026-01-02", "2025-12-31"]) == "2 Jan 2026"
+    assert plain_number(-1234567.05) == "-1,234,567.05"
+    assert date_of(days_of(2028, 2, 29)) == (2028, 2, 29)
+}

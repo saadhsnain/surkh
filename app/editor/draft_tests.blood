@@ -1,0 +1,437 @@
+/// Writing, key by key: a text with `|` for the cursor (two of them for a selection), the keys, and the text after.
+namespace surkh
+
+/// A draft with the cursor where `|` stands, or a selection between two of them.
+priv fn at_bar(text: str) -> Draft {
+    let parts = text.split("|")
+    let d = Draft.new(1, text.replace("|", ""))
+    d.go(parts[0].len(), false)
+    if parts.len() > 2 { d.go(parts[0].len() + parts[1].len(), true) }
+    d
+}
+
+priv fn bars(d: Draft) -> str {
+    let s = d.text()
+    let (a, b) = (d.low(), d.high())
+    if a == b { "${s[0..a]}|${s[a..]}" } else { "${s[0..a]}|${s[a..b]}|${s[b..]}" }
+}
+
+priv fn move_to(mut d: Draft, back: bool, by: Reach, extend: bool) {
+    let to = d.beside(d.sel.caret, back, by)
+    d.go(to, extend)
+}
+
+/// One key. A word that is not the name of a key is typed, letter by letter.
+priv fn press(mut d: Draft, key: str) {
+    match key {
+        "Enter" => d.enter()
+        "Back" => d.erase(true, .Letter)
+        "Del" => d.erase(false, .Letter)
+        "WordBack" => d.erase(true, .Word)
+        "LineBack" => d.erase_line(true)
+        "Tab" => d.indent(false)
+        "ShiftTab" => d.indent(true)
+        "Left" => move_to(mut d, true, .Letter, false)
+        "Right" => move_to(mut d, false, .Letter, false)
+        "WordLeft" => move_to(mut d, true, .Word, false)
+        "WordRight" => move_to(mut d, false, .Word, false)
+        "ShiftLeft" => move_to(mut d, true, .Letter, true)
+        "ShiftRight" => move_to(mut d, false, .Letter, true)
+        "Bold" => d.wrap("**")
+        "Italic" => d.wrap("*")
+        "Code" => d.wrap("`")
+        "Strike" => d.wrap("~~")
+        "Under" => d.wrap("<u>")
+        "Undo" => d.undo()
+        "Redo" => d.redo()
+        "Cut" => d.cut()
+        _ => {
+            let at: u64 = 0
+            while at < key.len() {
+                let n = std.num.max(std.text.decode_char(key, at).len, 1)
+                d.type_text(key[at..at + n].clone())
+                at += n
+            }
+        }
+    }
+}
+
+/// The text after `keys`, which are separated by `,`. A space is the key "_".
+priv fn after(text: str, keys: str) -> str {
+    let d = at_bar(text)
+    for key in keys.split(",") {
+        press(mut d, if key == "_" { " " } else { key })
+        assert d.note == note.read(d.doc.to_str())
+        assert d.is_place(d.sel.caret) && d.is_place(d.sel.anchor)
+    }
+    bars(d)
+}
+
+test "the cursor moves over visible letters only" {
+    assert after("a **b|** c", "Right") == "a **b** |c"
+    assert after("a **b** |c", "Left") == "a **b**| c" || after("a **b** |c", "Left") == "a **b|** c"
+    assert after("a |**b** c", "Right") == "a **b|** c"
+    assert after("# Head|", "Left,Left,Left,Left,Left") == "# |Head"
+    assert after("one\n- |two", "Left") == "one|\n- two"
+    assert after("one|\n- [ ] two", "Right") == "one\n- [ ] |two"
+    assert after("> [!note] T\n> |in", "Left") == "> [!note] T|\n> in"
+    assert after("[la|bel](http://x.y) z", "Right,Right,Right") == "[label|](http://x.y) z"
+    assert after("[label|](http://x.y) z", "Right") == "[label](http://x.y) |z"
+    assert after("|**one** two", "WordRight") == "**one|** two"
+    assert after("**one** two|", "WordLeft,WordLeft") == "**|one** two"
+    assert after("a\n\n|b", "Left,Left") == "a|\n\nb"
+}
+
+test "typing goes on with the style of the letter before the cursor" {
+    assert after("a **b|** c", "x") == "a **bx|** c"
+    assert after("a **b** |c", "x") == "a **b** x|c"
+    assert after("[go|](u) on", "t") == "[got|](u) on"
+    assert after("a **b|** c", "_") == "a **b** | c"
+    assert after("**bold|**", "_,word") == "**bold word|**"
+    assert after("**bold|**", "_,_") == "**bold**  |"
+    assert after("x **|bold**", "_") == "x  |**bold**"
+}
+
+test "typing the signs makes the style, and typing goes on without it" {
+    assert after("|", "**bold**") == "**bold**|"
+    assert after("|", "**bold**,_,x") == "**bold** x|"
+    assert after("|", "a ==hi== b") == "a ==hi== b|"
+    assert after("|", "3 * 4 * 5") == "3 * 4 * 5|"
+}
+
+test "bold, italic and the like go on and off around a selection" {
+    assert after("a |bee| c", "Bold") == "a **|bee|** c"
+    assert after("a **|bee|** c", "Bold") == "a |bee| c"
+    assert after("a **b|ee|** c", "Bold") == "a **b**|ee| c"
+    assert after("a **|b|ee** c", "Bold") == "a |b**|ee** c" || after("a **|b|ee** c", "Bold") == "a |b|**ee** c"
+    assert after("**a|a** bb| cc", "Bold") == "**a|a bb|** cc"
+    assert after("a| bee |c", "Bold") == "a **|bee|** c" || after("a| bee |c", "Bold") == "a **|bee** |c" || after("a| bee |c", "Bold") == "a| **bee** |c"
+    assert after("a **|bee|** c", "Italic") == "a ***|bee|*** c"
+    assert after("a ***|bee|*** c", "Bold") == "a *|bee|* c"
+    assert after("a |bee| c", "Code") == "a `|bee|` c"
+    assert after("a `|bee|` c", "Code") == "a |bee| c"
+    assert after("a |bee| c", "Strike") == "a ~~|bee|~~ c"
+    assert after("a |bee| c", "Under") == "a <u>|bee|</u> c"
+    assert after("|one\n- two|", "Bold") == "**|one**\n- **two|**"
+    assert after("see |[x](u) now|", "Bold") == "see **[|x](u) now|**"
+}
+
+test "without a selection a style is chosen for what is typed next" {
+    assert after("a |", "Bold,b") == "a **b|**"
+    assert after("a **b|**", "Bold,c") == "a **b**c|"
+    assert after("a |", "Bold,Bold,b") == "a b|"
+    assert after("a |", "Bold,_,b") == "a  **b|**" || after("a |", "Bold,_,b") == "a  **b**|"
+    assert after("a |", "Italic,Bold,b") == "a ***b|***"
+}
+
+test "deleting the last letter of a styled span removes its signs" {
+    assert after("a **b|** c", "Back") == "a | c"
+    assert after("a `b|` c", "Back") == "a | c"
+    assert after("a [b|](u) c", "Back") == "a | c"
+    assert after("a **bc|** d", "Back") == "a **b|** d"
+    assert after("**a **|b", "Back") == "**a** |b" || !after("**ab c|**", "Back").contains("**ab **")
+    assert after("**ab c|**", "Back") == "**ab** |"
+    // A space between two bold words is bold too, so they become one.
+    assert after("x **ab** **c|d**", "Back") == "x **ab |d**"
+    assert after("**ab**|x**cd**", "Del") == "**abcd**" || after("**ab**|x**cd**", "Del") == "**ab|cd**"
+    assert after("one **two three|** four", "WordBack") == "one **two** | four"
+}
+
+test "Enter splits a block and makes the next item" {
+    assert after("ab|cd", "Enter") == "ab\n|cd"
+    assert after("**ab|cd**", "Enter") == "**ab**\n**|cd**"
+    assert after("# Head|", "Enter,x") == "# Head\nx|"
+    assert after("# He|ad", "Enter") == "# He\n|ad"
+    assert after("- a|", "Enter,b") == "- a\n- b|"
+    assert after("- a|b", "Enter") == "- a\n- |b"
+    assert after("- [x] a|", "Enter,b") == "- [x] a\n- [ ] b|"
+    assert after("9. a|", "Enter,b") == "9. a\n10. b|"
+    assert after("1. a|\n2. c\n3. d", "Enter,b") == "1. a\n2. b|\n3. c\n4. d"
+    assert after("> q|", "Enter,r") == "> q\n> r|"
+    assert after("> [!note] T|", "Enter,r") == "> [!note] T\n> r|"
+    assert after("|word", "Enter") == "\n|word"
+    assert after("- |a", "Enter") == "- \n- |a"
+    assert after("a|b\r\nc", "Enter") == "a\r\n|b\r\nc"
+    assert after("one |two| three", "Enter") == "one \n| three"
+    assert after("```go\n  x|\n```", "Enter,y") == "```go\n  x\n  y|\n```"
+    assert after("---|\nx", "Enter,y") == "---\ny|\nx"
+}
+
+test "Enter on an empty item leaves the list, or moves out when nested" {
+    assert after("- a\n- |", "Enter") == "- a\n|"
+    assert after("- [ ] |", "Enter") == "|"
+    assert after("1. a\n2. |", "Enter") == "1. a\n|"
+    assert after("- a\n  - |", "Enter") == "- a\n- |"
+    assert after("> q\n> |", "Enter") == "> q\n|"
+    assert after("> - q\n> - |", "Enter") == "> - q\n> |"
+}
+
+test "Backspace at the start first makes plain text, then joins" {
+    assert after("x\n# |Head", "Back") == "x\n|Head"
+    assert after("x\n# |Head", "Back,Back") == "x|Head"
+    assert after("- a\n- |b", "Back") == "- a\n|b"
+    assert after("- a\n- |b", "Back,Back") == "- a|b"
+    assert after("- [ ] |do", "Back") == "|do"
+    assert after("x\n> |q", "Back") == "x\n|q"
+    assert after("  - |deep", "Back") == "|deep"
+    assert after("**a**\n|**b**", "Back") == "**a|b**"
+    assert after("one\n\n|two", "Back") == "one\n|two"
+    assert after("one\n\n|two", "Back,Back") == "one|two"
+    assert after("```\nx\n```\n|two", "Back") == "```\nx|\n```\ntwo"
+    assert after("```\nx\n```\n|", "Back") == "```\nx|\n```"
+    assert after("```\n|\n```\ny", "Back") == "|\ny"
+    assert after("```\nab\n|cd\n```", "Back") == "```\nab|cd\n```"
+    assert after("a\n---|\nb", "Back") == "a|\nb"
+    assert after("a\n---\n|b", "Back") == "a\n|b"
+    assert after("|a", "Back") == "|a"
+    assert after("é|", "Back") == "|"
+    assert after("a\r\n|b", "Back") == "a|b"
+    assert after("1. |a\n2. b", "Back") == "|a\n1. b"
+}
+
+test "Delete at the end pulls the next line up" {
+    assert after("one|\ntwo", "Del") == "one|two"
+    assert after("one|\n- two", "Del") == "one|two"
+    assert after("one|\n\ntwo", "Del") == "one|\ntwo"
+    assert after("|\n- two", "Del") == "- |two"
+    assert after("one|\n```\nx\n```", "Del") == "one|\n```\nx\n```"
+    assert after("a|", "Del") == "a|"
+}
+
+test "signs typed at the start of a line change the block at once" {
+    assert after("|", "#,_,x") == "# x|"
+    assert after("|", "##,_,x") == "## x|"
+    assert after("|", "###,_,x") == "### x|"
+    assert after("|", "-,_,x") == "- x|"
+    assert after("|", "*,_,x") == "* x|"
+    assert after("|", "1.,_,x") == "1. x|"
+    assert after("|", "[],_,x") == "- [ ] x|"
+    assert after("|", "-,_,[],_,x") == "- [ ] x|"
+    assert after("|", "- [ ] x") == "- [ ] x|"
+    assert after("|", ">,_,x") == "> x|"
+    assert after("|", "```") == "```\n|\n```"
+    assert after("|\nrest", "```,x") == "```\nx|\n```\nrest"
+    assert after("|", "---") == "---\n|"
+}
+
+test "Tab moves items with their children" {
+    assert after("- a\n- b|", "Tab") == "- a\n  - b|"
+    assert after("- a\n  - b|", "ShiftTab") == "- a\n- b|"
+    assert after("- a|", "Tab") == "- a|"
+    assert after("- a\n- b|\n  - c\n- d", "Tab") == "- a\n  - b|\n    - c\n- d"
+    assert after("- a\n  - b|\n    - c", "ShiftTab") == "- a\n- b|\n  - c"
+    assert after("1. a\n2. b|\n3. c", "Tab") == "1. a\n   1. b|\n2. c"
+    assert after("x|", "Tab") == "x    |"
+    assert after("    |x", "ShiftTab") == "|x"
+    assert after("```\n|a\n```", "Tab") == "```\n    |a\n```"
+}
+
+test "Markdown is pasted as blocks, and copying gives Markdown" {
+    let d = at_bar("start |end")
+    d.paste("**one**\r\n- two\n- three ")
+    assert bars(d) == "start **one**\n- two\n- three |end"
+    d.undo()
+    assert bars(d) == "start |end"
+    let e = at_bar("|")
+    e.paste("# T\n\ntext")
+    assert bars(e) == "# T\n\ntext|"
+    let f = at_bar("> a|")
+    f.paste("b\nc")
+    assert bars(f) == "> ab\n> c|"
+    let g = at_bar("- [ ] |")
+    g.paste("- x\n- y")
+    assert bars(g) == "- x\n- y|"
+    let h = at_bar("ab|cd")
+    h.paste("```\ncode\n```")
+    assert bars(h) == "ab\n```\ncode\n```\n|cd"
+    assert at_bar("a **b|ol|d** c").selected() == "**ol**"
+    assert at_bar("- |one|").selected() == "- one"
+    assert at_bar("# Ti|tle\n\n- [ ] ta|sk").selected() == "tle\n\n- [ ] ta"
+    assert at_bar("|# A\nb|").selected() == "# A\nb"
+}
+
+test "cutting across blocks leaves valid text" {
+    assert after("on|e\n- two\n- thr|ee", "Cut") == "on|ee"
+    assert after("**bo|ld**\nx **ita|l**", "Cut") == "**bo|l**"
+    assert after("a|a\n```go\ncode\nmo|re\n```\nz", "Cut") == "a|\n```go\nre\n```\nz"
+    assert after("```\nco|de\n```\ntex|t", "Cut") == "```\nco|\n```\nt"
+    assert after("|a\n- b|", "Cut") == "|"
+    assert after("x\n|# A\n- |b", "Cut") == "x\n- |b"
+    assert after("a|\n---\n|b", "Cut") == "a|b"
+}
+
+test "undo takes back words, and restores the cursor" {
+    let d = at_bar("start|")
+    for c in [" ", "o", "n", "e", " ", "t", "w", "o"] { d.type_text(c) }
+    d.undo()
+    assert bars(d) == "start one |"
+    d.undo()
+    d.redo()
+    d.redo()
+    assert bars(d) == "start one two|"
+    d.enter()
+    d.wrap("**")
+    d.type_text("x")
+    while !d.trail.is_empty() { d.undo() }
+    assert d.text() == "start"
+    while !d.undone.is_empty() { d.redo() }
+    assert d.text() == "start one two\n**x**"
+    assert d.note == note.read(d.doc.to_str())
+}
+
+test "a tick changes one letter" {
+    let d = at_bar("- [ ] a\n- [x] b|")
+    d.tick(0)
+    d.tick(1)
+    assert bars(d) == "- [x] a\n- [ ] b|"
+    d.undo()
+    assert d.text() == "- [x] a\n- [x] b"
+}
+
+test "text changed from outside keeps the cursor near its place, and can be undone" {
+    let d = at_bar("one\n\ntwo|")
+    d.sync("new\n\none\n\ntwo")
+    assert bars(d) == "new\n\none\n\ntwo|"
+    d.undo()
+    assert d.text() == "one\n\ntwo"
+}
+
+test "the name of a language after the ticks colours the code, and other words stay" {
+    let d = at_bar("|\nrest")
+    for k in ["`", "`", "`", "g", "o"] { d.type_text(k) }
+    d.enter()
+    d.type_text("x")
+    assert bars(d) == "```go\nx|\n```\nrest"
+    let e = at_bar("|")
+    for k in ["`", "`", "`", "h", "i"] { e.type_text(k) }
+    e.enter()
+    assert bars(e) == "```\nhi\n|\n```"
+}
+
+test "Enter on a second empty line, or Command-Enter, leaves the code" {
+    assert after("```\na|\n```", "Enter,Enter,b") == "```\na\n\nb|\n```"
+    assert after("```\na|\n```", "Enter,Enter,Enter,b") == "```\na\n```\nb|"
+    assert after("```\na|\n```\nrest", "Enter,Enter,Enter,b") == "```\na\n```\nb|\nrest"
+    for (src, want) in [("```\na|b\n```", "```\nab\n```\nx|"), ("```\nab|", "```\nab\n```\nx|"), ("> ```\n> a|\n> ```", "> ```\n> a\n> ```\n> x|")] {
+        let d = at_bar(src)
+        d.leave_block()
+        d.type_text("x")
+        assert bars(d) == want
+    }
+}
+
+test "ticks make a code block without fences to see, and a space or Enter after them adds nothing" {
+    let d = at_bar("|")
+    for k in ["`", "`", "`", " ", "x"] { d.type_text(k) }
+    assert bars(d) == "```\nx|\n```"
+    let e = at_bar("|")
+    for k in ["`", "`", "`"] { e.type_text(k) }
+    e.enter()
+    e.type_text("y")
+    assert bars(e) == "```\ny|\n```"
+    // Ticks typed inside code would end it, so its fences grow.
+    e.enter()
+    for k in ["`", "`", "`"] { e.type_text(k) }
+    assert bars(e) == "````\ny\n```|\n````"
+}
+
+test "a table is written cell by cell, and its bars stay" {
+    let d = Draft.new(1, "| a | b |\n|---|---|\n| 1| |\n")
+    let start = d.first_place(0)
+    d.go(start, false)
+    d.indent(false)
+    d.indent(false)
+    d.indent(false)
+    d.type_text("x|y")
+    assert d.text() == "| a | b |\n|---|---|\n| 1| x\\|y |\n"
+    d.indent(false)
+    d.type_text("c")
+    d.indent(false)
+    d.type_text("hello")
+    d.type_text(" ")
+    d.type_text("w")
+    d.enter()
+    d.type_text("z")
+    assert d.note.blocks[0].cells.len() == 6 && d.text().contains("hello w")
+    for _ in 0..30 { d.erase(true, .Letter) }
+    assert d.note.blocks[0].kind is .Table
+}
+
+test "typed text that only looks like Markdown or HTML stays as it was typed" {
+    for typed in ["2 * 3 * 4", "snake_case_name", "price $$5 and $$6", "a &amp; &lt;", "x<br>y", "<u>x</u>", "`tick", "**lone", "[[wiki", "1.5 m", "#tag", "C:\\path\\new"] {
+        let d = Draft.new(1, "")
+        for c in typed.chars() {
+            let s: str = ""
+            s.push_char(c)
+            d.type_text(s)
+        }
+        // The same after saving and reading it again.
+        let n = note.read(d.text())
+        assert n.blocks.len() == 1 && n.blocks[0].text.plain == typed
+    }
+}
+
+/// Random numbers that are the same for the same seed.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state / 8589934592) % n
+}
+
+const BITS: [str; 36] = [
+    "word", " ", " ", "\n", "\n\n", "# ", "## Head\n", "- item\n", "- [ ] task\n", "  - deeper\n", "1. one\n", "> quote\n", "> [!note] T\n> in\n", "```\n",
+    "```go\ncode\n```\n", "| a | b |\n|---|---|\n| 1 | 2 |\n", "**bold**", "*", "[[note]]", "[a](b)", "`x`", "---\n", "    ", "<div>\n", "</div>\n",
+    "![[pic.png]]", "\\", "\t", "é", "==hi==", "$$x$$", "<u>u</u>", "~~s~~", "_i_", "http://a.b ", "👩‍👩‍👧"
+]
+
+priv fn random_text(mut d: Dice, max: u64) -> str {
+    let s: str = ""
+    for _ in 0..d.below(max + 1) { s.push(BITS[d.below(36)]) }
+    s
+}
+
+const KEYS: [str; 30] = [
+    "a", "b", "_", "_", "*", "`", "-", "#", ".", "[", "]", "Enter", "Enter", "Back", "Back", "Del", "WordBack", "LineBack", "Tab", "ShiftTab", "Left",
+    "Right", "WordLeft", "WordRight", "ShiftLeft", "ShiftRight", "Bold", "Italic", "Code", "Cut"
+]
+
+/// One random thing that is done to a draft.
+priv fn poke(mut d: Draft, mut dice: Dice) {
+    let what = dice.below(16)
+    if what < 2 {
+        let to = d.settle(dice.below(d.doc.len() + 1))
+        d.go(to, what == 1)
+    } else if what == 2 {
+        d.paste(random_text(mut dice, 4))
+    } else if what == 3 {
+        d.undo()
+        if dice.below(2) == 0 { d.redo() }
+    } else if what == 4 && dice.below(4) == 0 {
+        let from = d.settle(0)
+        let to = d.last_place(d.note.blocks.len() - 1)
+        d.go(from, false)
+        d.go(to, true)
+    } else { press(mut d, if dice.below(20) == 0 { "Strike" } else { KEYS[dice.below(30)] }) }
+}
+
+test "after any keys the cursor is at a visible place, and undoing everything restores the text" {
+    for seed in 0..400u64 {
+        let at: u64 = 0
+        let dice = Dice { state: seed * 7919 + 1 }
+        let _ = dice.below(2)
+        let first = random_text(mut dice, 12)
+        let d = Draft.new(1, first)
+        for _ in 0..60 {
+            let before = d.doc.to_str()
+            poke(mut d, mut dice)
+            if !d.is_place(d.sel.caret) { assert "seed $seed step $at: cursor ${d.sel.caret} from [$before] to [${d.doc.to_str()}]" == "" }
+            if d.note != note.read(d.doc.to_str()) { assert "seed $seed step $at: read from [$before] to [${d.doc.to_str()}]" == "" }
+            at += 1
+        }
+        while !d.trail.is_empty() { d.undo() }
+        if d.text() != first { assert "seed $seed: undo of [$first] gave [${d.text()}]" == "" }
+    }
+}

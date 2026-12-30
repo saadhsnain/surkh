@@ -1,0 +1,252 @@
+/// How the help with writing looks: the menu at the cursor, the formatting bar, the block handles and their popups.
+namespace surkh
+
+const MENU_W: f32 = 248.0
+const MENU_MOST: f32 = 340.0
+const WRITE_ROW: f32 = 30.0
+const HEADER: f32 = 26.0
+const PAD: f32 = 6.0
+
+const WRITE_BAR_H: f32 = 38.0
+const BUTTON: f32 = 30.0
+const TURN_W: f32 = 112.0
+
+/// A box at `at` of the open stack.
+priv fn draw_floating(key: str, at: ui.Rect, style: ui.Style, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, around(at)) { mut v =>
+        let id = v.style(style)
+        v.stack("box", within(at, id)) { mut v => body(mut v) }
+    }
+}
+
+/// A box that takes its own presses, and keeps the keyboard where it is: a press sends `msg`, the pointer
+/// over it sends `over`, and the wheel steps through the entries when `wheel` is set.
+priv struct WritePress { msg: Option<WriteMsg> = .None, over: Option<WriteMsg> = .None, wheel: bool = false }
+
+priv fn draw_pressed(key: str, at: ui.Rect, style: ui.Style, name: str, move press: WritePress, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, around(at)) { mut v =>
+        let id = v.style(style)
+        v.stack("box", within(at, id)) { mut v => body(mut v) }
+        // A handler belongs to the node closed just before it: here the box, not the last thing in it.
+        v.on_input() { move e => match e.kind {
+            .Down { button: .Left, .. } => if press.msg is .Some(m) { .Send(.Write { msg: m.clone() }) } else { .Take }
+            .Down { .. } => .Take
+            .Move => if press.over is .Some(m) { .Send(.Write { msg: m.clone() }) } else { .Take }
+            .Wheel { dy, .. } => if press.wheel { .Send(.Write { msg: .Step { down: dy > 0.0 } }) } else { .Pass }
+            _ => .Pass
+        } }
+        if !name.is_empty() { v.describe(0u8, name) }
+    }
+}
+
+priv fn popup_style(look: theme.Theme) -> ui.Style {
+    ui.Style {
+        radius: 9.0, bg: .Some(rgb(look.color.surface)), border_w: 1.0, border: .Some(rgb(look.color.line))
+        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: if look.dark { 0.33 } else { 0.12 }, clip_children: true
+    }
+}
+
+/// A line of the menu at the cursor: a section's name, or an entry.
+@derive(Copy)
+priv struct MenuLine { header: bool, entry: u64 }
+
+priv fn menu_lines(m: Inline) -> Vec<MenuLine> {
+    let out: Vec<MenuLine> = []
+    let section = ""
+    for i in 0..m.entries.len() {
+        if m.entries[i].section != section {
+            section = m.entries[i].section.clone()
+            out.push(MenuLine { header: true, entry: i })
+        }
+        out.push(MenuLine { header: false, entry: i })
+    }
+    out
+}
+
+priv fn draw_inline(s: State, m: Inline, mut v: ui.View<Msg>) {
+    if m.entries.is_empty() { return }
+    let caret = s.caret_rect() ?? return
+    let look = s.look
+    let c = look.color
+    let k = kit_look(look)
+    let lines = menu_lines(m)
+    let total: f32 = 2.0 * PAD
+    for l in lines { total += if l.header { HEADER } else { WRITE_ROW } }
+    let (ox, oy) = s.main_origin()
+    let anchor = ui.Rect { x: caret.x - ox - 8.0, y: caret.y - oy, w: 1.0, h: caret.h }
+    if anchor.y + anchor.h < 0.0 || anchor.y > s.view_height() { return }
+    let at = kit.place(anchor, MENU_W, std.num.min(total, MENU_MOST), ui.Size { w: s.main_width(), h: s.view_height() })
+    // The lit entry is always in sight: the list starts as late as that needs, and no later.
+    let lit = lines.find_index({ l => !l.header && l.entry == m.chosen }) ?? 0
+    let used: f32 = 0.0
+    let first = lit + 1
+    let room = at.h - 2.0 * PAD
+    while first > 0 {
+        let h = if lines[first - 1].header { HEADER } else { WRITE_ROW }
+        if used + h > room { break }
+        used += h
+        first -= 1
+    }
+    // Everything fits below the first line while the lit one is near the top.
+    let shown = first
+    let glyphs = m.pages
+    draw_pressed("write-menu", at, popup_style(look), "", WritePress { wheel: true }, mut v) { mut v =>
+        let y = PAD
+        for i in shown..lines.len() {
+            let l = lines.get_view(i) ?? break
+            let h = if l.header { HEADER } else { WRITE_ROW }
+            if y + h > at.h - PAD + 1.0 { break }
+            let e = m.entries.get_view(l.entry) ?? break
+            let spot = ui.Rect { x: PAD, y, w: at.w - 2.0 * PAD - 2.0, h }
+            y += h
+            if l.header {
+                v.stack("h$i", around(spot)) { mut v =>
+                    v.stack("t", within(spot, ui.StyleId.none())) { mut v =>
+                        kit.label(mut v, e.section, 8.0, 2.0, spot.w - 16.0, HEADER - 2.0, kit.SMALL, k.muted, k.body, .Left)
+                    }
+                }
+                continue
+            }
+            let on = l.entry == m.chosen
+            let style = ui.Style { radius: 5.0, bg: if on { .Some(k.light) } else { .None } }
+            let index = l.entry
+            let press = WritePress { msg: .Some(.Choose { at: index }), over: if on { .None } else { .Some(.Light { at: index }) }, wheel: true }
+            draw_pressed("r$i", spot, style, e.label, move press, mut v) { mut v =>
+                let ink = if on { rgb(c.active) } else { k.ink }
+                kit.label(mut v, e.label, 34.0, 0.0, spot.w - 40.0, WRITE_ROW, kit.TEXT, ink, k.body, .Left)
+                if glyphs { kit.label(mut v, e.glyph, 8.0, 0.0, 22.0, WRITE_ROW, kit.TEXT, ink, k.body, .Center) }
+                else { kit.icon(mut v, e.icon, 9.0, 7.0, 16.0, if on { rgb(c.active) } else { k.soft }, kit.STROKE) }
+            }
+        }
+    }
+}
+
+/// Where the formatting bar goes, in the main area: over the chosen text, else under it, and never on it.
+priv fn bar_at(s: State, w: f32) -> Option<ui.Rect> {
+    let box = s.chosen_rect() ?? return .None
+    let (ox, oy) = s.main_origin()
+    let top = box.y - oy
+    let bottom = top + box.h
+    let view = s.view_height()
+    if bottom < 0.0 || top > view { return .None }
+    let y = if top - WRITE_BAR_H - 6.0 >= 4.0 { top - WRITE_BAR_H - 6.0 } else if bottom + 6.0 + WRITE_BAR_H <= view - 4.0 { bottom + 6.0 } else { return .None }
+    let first = s.selection_rects().get_cloned(0) ?? return .None
+    let x = std.num.max(std.num.min(first.x - ox - 8.0, s.main_width() - w - 8.0), 8.0)
+    .Some(ui.Rect { x, y, w, h: WRITE_BAR_H })
+}
+
+priv fn mark_icon(mark: Fmt) -> (kit.Icon, str) {
+    match mark {
+        .Bold => (.Bold, "Bold  ⌘B")
+        .Italic => (.Italic, "Italic  ⌘I")
+        .Underline => (.Type, "Underline  ⌘U")
+        .Strike => (.Strikethrough, "Strikethrough  ⇧⌘X")
+        .Code => (.Code, "Code  ⌘E")
+        .Highlight => (.Highlighter, "Highlight  ⇧⌘H")
+        .Link => (.Link, "Link  ⌘K")
+    }
+}
+
+priv fn draw_bar_button(s: State, key: str, x: f32, mark: Fmt, move msg: WriteMsg, mut v: ui.View<Msg>) {
+    let k = kit_look(s.look)
+    let on = s.write.lit.contains(mark)
+    let (icon, name) = mark_icon(mark)
+    let spot = ui.Rect { x, y: 3.0, w: BUTTON, h: BUTTON }
+    let style = ui.Style { radius: 5.0, bg: if on { .Some(k.light) } else { .None }, hover_bg: .Some(if on { k.light } else { k.hover }) }
+    let ink = if on { rgb(s.look.color.active) } else { k.soft }
+    draw_pressed(key, spot, style, name, WritePress { msg: .Some(move msg) }, mut v) { mut v =>
+        if mark == .Underline {
+            kit.label(mut v, "U", 0.0, 0.0, BUTTON, BUTTON - 2.0, 15.0, ink, k.body, .Center)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 9.0, y: 22.0, w: 12.0, h: 1.5 }, fill: ink })
+        } else { kit.icon(mut v, icon, 7.0, 7.0, 16.0, ink, kit.STROKE) }
+    }
+}
+
+priv fn draw_format(s: State, mut v: ui.View<Msg>) {
+    if !s.pane.editing || s.pane.press.held || s.write.pop is .Some(_) || s.write.inline is .Some(_) || s.write.grip is .Some(_) { return }
+    let (low, high) = s.selection()
+    if low == high { return }
+    let w = 4.0 + TURN_W + 9.0 + 7.0 * BUTTON + 4.0
+    let at = bar_at(s, w) ?? return
+    let k = kit_look(s.look)
+    draw_pressed("write-bar", at, popup_style(s.look), "", WritePress {}, mut v) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: TURN_W + 7.0, y: 8.0, w: 1.0, h: WRITE_BAR_H - 18.0 }, fill: k.line })
+        let turn = ui.Rect { x: 3.0, y: 3.0, w: TURN_W, h: BUTTON }
+        draw_pressed("turn", turn, ui.Style { radius: 5.0, hover_bg: .Some(k.hover) }, "Turn into", WritePress { msg: .Some(.TurnMenu) }, mut v) { mut v =>
+            kit.label(mut v, shape_name(s.write.shape), 8.0, 0.0, TURN_W - 26.0, BUTTON, kit.TEXT, k.soft, k.body, .Left)
+            kit.icon(mut v, .ChevronDown, TURN_W - 19.0, 9.0, 12.0, k.muted, kit.STROKE)
+        }
+        let x = TURN_W + 12.0
+        for i in 0..MARKS.len() {
+            let mark = MARKS[i]
+            draw_bar_button(s, "m$i", x, mark, .Format { mark }, mut v)
+            x += BUTTON
+        }
+        draw_bar_button(s, "link", x, .Link, .LinkField, mut v)
+    }
+}
+
+priv fn draw_handle(key: str, at: ui.Rect, icon: kit.Icon, name: str, s: State, mut v: ui.View<Msg>) {
+    let k = kit_look(s.look)
+    draw_floating(key, at, ui.Style { radius: 5.0, hover_bg: .Some(k.hover) }, mut v) { mut v =>
+        let side = std.num.min(at.w - 3.0, 16.0)
+        kit.icon(mut v, icon, ((at.w - side) / 2.0).floor(), ((at.h - side) / 2.0).floor(), side, k.muted, kit.STROKE)
+        // No input of its own: the press goes on to `write_pointer`.
+        v.describe(0u8, name)
+    }
+}
+
+priv fn draw_handles(s: State, mut v: ui.View<Msg>) {
+    if s.write.inline is .Some(_) { return }
+    // Only the block menu keeps the handle it came from.
+    if s.write.pop is .Some(p) && !(p.kind is .Block { .. }) { return }
+    if s.write.grip is .Some(g) && g.moved { return }
+    let (plus, grip) = s.handles() ?? return
+    if plus.y < -12.0 || plus.y > s.view_height() { return }
+    draw_handle("write-plus", plus, .Plus, "Add a block below. Option-click to add above", s, mut v)
+    draw_handle("write-grip", grip, .GripVertical, "Drag to move, click for actions", s, mut v)
+}
+
+/// The held block fades, and a red line shows where it would go.
+priv fn draw_drag(s: State, mut v: ui.View<Msg>) {
+    let .Some(g) = s.write.grip else { return }
+    if !g.moved { return }
+    let l = Lines.of(s.text())
+    let (ox, oy) = s.main_origin()
+    let (col, width) = s.column()
+    if s.lines_rect(l, g.from, g.to) is .Some(r) {
+        let at = ui.Rect { x: col, y: r.y - oy, w: width, h: r.h }
+        let veil = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.look.color.paper, 0.6)) })
+        v.stack("moving", around(at)) { mut v => v.stack("box", within(at, veil)) { mut _v => } }
+    }
+    if g.slot is .None { return }
+    let red = rgb(s.look.color.red)
+    let at = ui.Rect { x: g.mark.0 - 3.0, y: g.mark.1 - 3.5, w: col + width - g.mark.0 + 3.0, h: 7.0 }
+    v.stack("marker", around(at)) { mut v =>
+        v.stack("box", within(at, ui.StyleId.none())) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 3.0, y: 2.0, w: at.w - 3.0, h: 3.0 }, fill: red, radius: 1.5 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 7.0, h: 7.0 }, fill: red, radius: 3.5 })
+        }
+    }
+}
+
+/// Drawn over the main area, on top of the text.
+pub fn draw_write(s: State, mut v: ui.View<Msg>) {
+    draw_drag(s, mut v)
+    draw_handles(s, mut v)
+    draw_format(s, mut v)
+    if s.write.inline is .Some(m) { draw_inline(s, m, mut v) }
+}
+
+priv fn field_typed(move text: str) -> Msg { .Write { msg: .Field { text } } }
+
+pub fn draw_write_over(s: State, mut v: ui.View<Msg>) {
+    if s.screen != .Page { return }
+    let .Some(p) = s.write.pop else { return }
+    let (placeholder, width): (str, f32) = match p.kind { .Block { .. } => ("Search actions…", 240.0), .Turn { .. } => ("Turn into…", 220.0), .Link { .. } => ("Paste a link or search pages", 320.0) }
+    let filter: kit.Filter<Msg> = kit.Filter {
+        value: p.typed.clone(), placeholder, typed: field_typed
+        up: .Write { msg: .Arrow { down: false } }, down: .Write { msg: .Arrow { down: true } }, enter: .Write { msg: .Enter }
+    }
+    kit.menu(mut v, MENU, p.anchor, width, ui.Size { w: s.width, h: s.height }, kit_look(s.look), s.pop_items(), p.chosen, .Some(move filter), .Write { msg: .Close })
+}

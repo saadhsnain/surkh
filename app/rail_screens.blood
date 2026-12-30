@@ -1,0 +1,176 @@
+/// Drawing Home, Tasks and Trash.
+namespace surkh
+
+const CARD_W: f32 = 176.0
+const CARD_H: f32 = 108.0
+const GAP: f32 = 12.0
+
+priv fn draw_card(s: State, at: u64, w: f32, mut v: ui.View<Msg>) {
+    let look = s.look
+    let c = look.color
+    let p = s.rail.recent.get_view(at) ?? return
+    let id = p.id
+    let style = v.style(ui.Style { radius: 9.0, bg: .Some(rgb(c.surface)), border_w: 1.0, border: .Some(rgb(c.line)), hover_bg: .Some(ui.Color.mix_srgb(rgb(c.surface), rgb(c.hover), c.hover_alpha)) })
+    v.stack("card$id", ui.Box { w: .Fixed(w), h: .Fixed(CARD_H), style }) { mut v =>
+        text(mut v, p.label, 13.0, 54.0, w - 24.0, 22.0, 14.0, rgb(c.ink), .Bold)
+        text(mut v, p.path, 13.0, 77.0, w - 24.0, 18.0, 12.0, rgb(c.muted), .Body)
+        draw_page_icon(mut v, p.glyph, 14.0, 17.0, 24.0, rgb(c.subtle))
+    }
+    v.on_click(.Go { id })
+    v.describe(0u8, p.label)
+}
+
+priv fn draw_home(s: State, mut v: ui.View<Msg>) {
+    let look = s.look
+    let c = look.color
+    let (left, width) = s.column()
+    let columns = std.num.max(((width + GAP) / (CARD_W + GAP)).floor(), 1.0)
+    let cw = ((width + GAP) / columns - GAP).floor()
+    let per = columns.to_u64()
+    v.scroll("home", ui.Box { h: .Fill }) { mut v =>
+        v.col("column", ui.Box { pad: ui.Insets { left, top: 44.0, bottom: 80.0 }, w: .Fixed(left + width) }) { mut v =>
+            v.stack("greeting", ui.Box { h: .Fixed(70.0) }) { mut v =>
+                let words = greeting(s.wall_ms, s.rail.zone ?? 0, s.book.owner)
+                text(mut v, words, 0.0, 0.0, width, 50.0, std.num.min(look.text.title.size, width / 13.0), rgb(c.headline), .Bold)
+            }
+            v.stack("recent", ui.Box { h: .Fixed(32.0) }) { mut v => text(mut v, "Recently edited", 0.0, 0.0, width, 20.0, 13.0, rgb(c.muted), .Bold) }
+            let n = s.rail.recent.len()
+            let row: u64 = 0
+            while row * per < n {
+                v.row("cards$row", ui.Box { h: .Fixed(CARD_H + GAP), gap: GAP }) { mut v =>
+                    for i in row * per..std.num.min((row + 1) * per, n) { draw_card(s, i, cw, mut v) }
+                }
+                row += 1
+            }
+            if !s.rail.favorites.is_empty() {
+                v.stack("favorites", ui.Box { h: .Fixed(52.0) }) { mut v => text(mut v, "Favorites", 0.0, 22.0, width, 20.0, 13.0, rgb(c.muted), .Bold) }
+                for p in s.rail.favorites {
+                    let id = p.id
+                    let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(look)) })
+                    v.stack("f$id", ui.Box { w: .Fixed(width), h: .Fixed(38.0), style }) { mut v =>
+                        text(mut v, p.label, 36.0, 0.0, width * 0.6, 38.0, 14.0, rgb(c.ink), .Body)
+                        kit.label(mut v, p.path, width * 0.66, 0.0, width * 0.34 - 8.0, 38.0, 12.0, rgb(c.muted), slot(.Body), .Right)
+                        draw_page_icon(mut v, p.glyph, 9.0, 11.0, 16.0, rgb(c.subtle))
+                    }
+                    v.on_click(.Go { id })
+                    v.describe(0u8, p.label)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_tab(s: State, key: str, name: str, count: u64, done: bool, x: f32, mut v: ui.View<Msg>) -> f32 {
+    let look = s.look
+    let c = look.color
+    let on = s.rail.done == done
+    let nw = kit.text_width(mut v, name, 14.0, slot(.Bold)).ceil()
+    let number = "$count"
+    let w = nw + kit.text_width(mut v, number, 12.0, slot(.Body)).ceil() + 28.0
+    let at = ui.Rect { x, y: 0.0, w, h: 34.0 }
+    if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 34.0, w, h: 2.0 }, fill: rgb(c.button) }) }
+    v.stack(key, around(at)) { mut v =>
+        v.stack("on", within(at, ui.StyleId.none())) { mut v =>
+            let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(look)) })
+            v.stack("tab", ui.Box { h: .Fill, style }) { mut v =>
+                text(mut v, name, 10.0, 0.0, nw + 2.0, 34.0, 14.0, rgb(if on { c.ink } else { c.muted }), if on { .Bold } else { .Body })
+                text(mut v, number, nw + 17.0, 1.0, w - nw - 16.0, 34.0, 12.0, rgb(c.muted), .Body)
+            }
+            v.on_click(.Rail { msg: .Tab { done } })
+            v.describe(0u8, name)
+        }
+    }
+    w
+}
+
+priv fn draw_list_line(s: State, at: u64, left: f32, width: f32, mut v: ui.View<Msg>) {
+    let look = s.look
+    let c = look.color
+    let line = s.rail.lines.get_view(at) ?? return
+    let high = s.rail.list.tops[at + 1] - s.rail.list.tops[at]
+    v.col("l$at", ui.Box { h: .Fixed(high), pad: ui.Insets { left } }) { mut v =>
+        match line {
+            .Title => {
+                v.stack("title", ui.Box { w: .Fixed(width), h: .Fixed(high) }) { mut v =>
+                    text(mut v, if s.screen == .Tasks { "Tasks" } else { "Trash" }, 0.0, 44.0, width, 50.0, look.text.title.size, rgb(c.headline), .Bold)
+                    if s.screen == .Tasks { text(mut v, "Every to-do written in your pages, grouped by page. Ticking one here ticks it on its page.", 0.0, 96.0, width, 20.0, 14.0, rgb(c.muted), .Body) }
+                }
+            }
+            .Tabs => {
+                v.stack("tabs", ui.Box { w: .Fixed(width), h: .Fixed(high) }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 36.0, w: width, h: 1.0 }, fill: rgb(c.line) })
+                    let w = draw_tab(s, "open", "To do", s.rail.open_count, false, 0.0, mut v)
+                    let _ = draw_tab(s, "done", "Done", s.rail.done_count, true, w + 4.0, mut v)
+                }
+            }
+            .Group { id, label, glyph, path } => {
+                v.col("group", ui.Box { w: .Fixed(width), h: .Fixed(high), pad: ui.Insets { top: 22.0 } }) { mut v =>
+                    let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(look)) })
+                    let nw = std.num.min(kit.text_width(mut v, label, 14.0, slot(.Bold)).ceil() + 2.0, width - 40.0)
+                    v.stack("page", ui.Box { h: .Fixed(32.0), style }) { mut v =>
+                        text(mut v, label, 32.0, 0.0, nw, 32.0, 14.0, rgb(c.ink), .Bold)
+                        if !path.is_empty() { text(mut v, "in $path", 44.0 + nw, 0.0, std.num.max(width - nw - 52.0, 0.0), 32.0, 12.0, rgb(c.muted), .Body) }
+                        draw_page_icon(mut v, glyph, 6.0, 8.0, 16.0, rgb(c.subtle))
+                    }
+                    v.on_click(.Go { id })
+                    v.describe(0u8, "Open $label")
+                }
+            }
+            .Todo { id, intro, line: number, done, text: words } => {
+                let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(look)) })
+                v.stack("task", ui.Box { w: .Fixed(width), h: .Fixed(high), style }) { mut v =>
+                    let room = width - 44.0
+                    text(mut v, words, 36.0, 0.0, room, high, 15.0, rgb(if done { c.muted } else { c.ink }), .Body)
+                    if done {
+                        let across = std.num.min(kit.text_width(mut v, words, 15.0, slot(.Body)), room)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 36.0, y: high / 2.0, w: across, h: 1.0 }, fill: rgb(c.muted) })
+                    }
+                    let spot = ui.Rect { x: 8.0, y: (high - 16.0) / 2.0, w: 16.0, h: 16.0 }
+                    v.stack("check", around(spot)) { mut v =>
+                        v.stack("on", within(spot, ui.StyleId.none())) { mut v =>
+                            kit.checkbox(mut v, "box", done, words, kit_look(look), .Rail { msg: .Tick { id, intro, line: number } })
+                        }
+                    }
+                }
+                v.on_click(.Go { id })
+            }
+            .Deleted { id, label, glyph, path } => {
+                v.stack("gone", ui.Box { w: .Fixed(width), h: .Fixed(high) }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: high - 1.0, w: width, h: 1.0 }, fill: rgb(c.line) })
+                    let nw = std.num.min(kit.text_width(mut v, label, 14.0, slot(.Body)).ceil() + 2.0, width - 170.0)
+                    text(mut v, label, 34.0, 0.0, nw, high, 14.0, rgb(c.ink), .Body)
+                    if !path.is_empty() { text(mut v, "in $path", 46.0 + nw, 0.0, std.num.max(width - nw - 190.0, 0.0), high, 12.0, rgb(c.muted), .Body) }
+                    draw_page_icon(mut v, glyph, 7.0, 15.0, 16.0, rgb(c.subtle))
+                    let restore = ui.Rect { x: width - 134.0, y: 8.0, w: 100.0, h: 30.0 }
+                    v.stack("restore", around(restore)) { mut v =>
+                        v.stack("on", within(restore, ui.StyleId.none())) { mut v => kit.text_button(mut v, "b", .Some(.ArchiveRestore), "Restore", kit_look(look), .Rail { msg: .Restore { id } }) }
+                    }
+                    let purge = ui.Rect { x: width - 32.0, y: 8.0, w: 30.0, h: 30.0 }
+                    v.stack("purge", around(purge)) { mut v =>
+                        v.stack("on", within(purge, ui.StyleId.none())) { mut v => kit.icon_button(mut v, "b", .Trash2, "Delete forever", 30.0, rgb(c.muted), kit_look(look), .Rail { msg: .AskPurge { id } }) }
+                    }
+                }
+            }
+            .Empty { text: words } => {
+                v.stack("empty", ui.Box { w: .Fixed(width), h: .Fixed(high) }) { mut v => text(mut v, words, 0.0, 16.0, width, 22.0, 14.0, rgb(c.muted), .Body) }
+            }
+        }
+    }
+}
+
+/// The main area of Home, Tasks and Trash.
+pub fn draw_rail_screen(s: State, mut v: ui.View<Msg>) {
+    if s.screen == .Home {
+        draw_home(s, mut v)
+        return
+    }
+    let (left, width) = s.column()
+    let high = s.view_height()
+    v.stack("screen", ui.Box { h: .Fill }) { mut v =>
+        let at = s.rail.list.shown(high)
+        v.list("lines", ui.Box { h: .Fill }, at) { mut v =>
+            for i in at.first..at.end { draw_list_line(s, i, left, width, mut v) }
+        }
+    }
+    v.on_input() { move e => match e.kind { .Wheel { dy, .. } => .Send(.Rail { msg: .ScrollList { dy } }), _ => .Pass } }
+}

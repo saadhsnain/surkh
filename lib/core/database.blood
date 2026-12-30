@@ -1,0 +1,213 @@
+namespace core
+
+priv struct Field {
+    kind: str
+    text: str
+    stamp: u64
+    column: u64
+}
+
+// The value a row shows under a column key, or None for a key that no longer
+// names a column.
+priv fn lookup(db: Page, row: Page, key: str) -> Option<Field> {
+    if key == "title" { return .Some(Field { kind: "text", text: row.title.clone(), stamp: 0, column: 0 }) }
+    if key == "status" {
+        let text = if row.stage.is_empty() { db.stages.get_cloned(0) ?? "" } else { row.stage.clone() }
+        return .Some(Field { kind: "status", text, stamp: 0, column: 0 })
+    }
+    for n in 0..db.schema.len() {
+        if key != "p${db.schema[n].id}" { continue }
+        let kind = db.schema[n].kind.clone()
+        let stamp = if kind == "created" { row.created } else if kind == "edited" { row.edited } else { 0u64 }
+        return .Some(Field { kind, text: row.cells.get_cloned(n) ?? "", stamp, column: n })
+    }
+    .None
+}
+
+priv fn ticked(text: str) -> bool { text == "true" || text == "yes" }
+
+priv fn number(text: str) -> Option<f64> {
+    let clean = text.trim().replace(",", "")
+    let value = std.num.parse_f64(clean) ?? return .None
+    .Some(value)
+}
+
+priv fn holds(field: Field, op: str, value: str) -> bool {
+    if op == "checked" { return ticked(field.text) }
+    if op == "unchecked" { return !ticked(field.text) }
+    let blank = field.text.is_empty() && field.stamp == 0
+    if op == "empty" { return blank }
+    if op == "not_empty" { return !blank }
+    // A rule that is still being written filters nothing.
+    if value.is_empty() { return true }
+    let text = std.text.lower(field.text)
+    let want = std.text.lower(value)
+    if op == "contains" { return text.contains(want) }
+    if op == "not_contains" { return !text.contains(want) }
+    if op == "is" || op == "is_not" {
+        let found = false
+        if field.kind == "multi" {
+            for part in text.split("\n") {
+                if part == want { found = true }
+            }
+        } else {
+            found = text == want
+        }
+        return found == (op == "is")
+    }
+    if op == "before" { return !text.is_empty() && text < want }
+    if op == "after" { return text > want }
+    let limit = number(value) ?? return true
+    let actual = number(field.text) ?? return false
+    if op == "gt" { return actual > limit }
+    if op == "lt" { return actual < limit }
+    if op == "ge" { return actual >= limit }
+    if op == "le" { return actual <= limit }
+    true
+}
+
+priv fn passes(db: Page, row: Page, rules: Vec<Rule>) -> bool {
+    for rule in rules {
+        let .Some(field) = lookup(db, row, rule.key) else { continue }
+        if !holds(field, rule.op, rule.value) { return false }
+    }
+    true
+}
+
+// -1, 0 or 1 for two rows under one sort rule. Blank values stay last in both
+// directions, and options sort in the order they are listed.
+priv fn compare(db: Page, a: Page, b: Page, order: Order) -> i64 {
+    let .Some(x) = lookup(db, a, order.key) else { return 0 }
+    let .Some(y) = lookup(db, b, order.key) else { return 0 }
+    let x_blank = x.text.is_empty() && x.stamp == 0
+    let y_blank = y.text.is_empty() && y.stamp == 0
+    if x.kind != "checkbox" && (x_blank || y_blank) {
+        return if x_blank == y_blank { 0 } else if x_blank { 1 } else { -1 }
+    }
+    let result = 0i64
+    if x.kind == "created" || x.kind == "edited" {
+        result = if x.stamp < y.stamp { -1 } else if x.stamp > y.stamp { 1 } else { 0 }
+    } else if x.kind == "checkbox" {
+        let l = ticked(x.text)
+        let r = ticked(y.text)
+        result = if l == r { 0 } else if r { -1 } else { 1 }
+    } else if x.kind == "status" || x.kind == "select" {
+        let l = rank(db, x)
+        let r = rank(db, y)
+        result = if l < r { -1 } else if l > r { 1 } else { 0 }
+    } else if x.kind == "number" && number(x.text).is_some() && number(y.text).is_some() {
+        let l = number(x.text) ?? 0.0
+        let r = number(y.text) ?? 0.0
+        result = if l < r { -1 } else if l > r { 1 } else { 0 }
+    } else {
+        let l = std.text.lower(x.text)
+        let r = std.text.lower(y.text)
+        result = if l < r { -1 } else if l > r { 1 } else { 0 }
+    }
+    if order.desc { -result } else { result }
+}
+
+priv fn rank(db: Page, field: Field) -> u64 {
+    if field.kind == "status" {
+        for j in 0..db.stages.len() {
+            if db.stages[j] == field.text { return j }
+        }
+        return db.stages.len()
+    }
+    find_choice(db.schema[field.column].choices, field.text)
+}
+
+priv fn rows(pages: Vec<Page>, db: u64, term: str) -> str {
+    let needle = std.text.lower(term.trim())
+    let parent = pages[db].id
+    let rules: Vec<Rule> = []
+    let sorts: Vec<Order> = []
+    for view in pages[db].views {
+        if view.id == pages[db].view {
+            rules.append_cloned(view.filters)
+            sorts.append_cloned(view.sorts)
+        }
+    }
+    let positions: Vec<u64> = []
+    for j in 0..pages.len() {
+        let p = pages[j]
+        if p.trash || p.parent != parent || !matches(p, needle) || !passes(pages[db], p, rules) { continue }
+        positions.push(j)
+    }
+    if !sorts.is_empty() {
+        // Rows that tie keep their original order.
+        positions.sort_by({ (a: u64, b: u64) -> Ordering =>
+            let verdict = 0i64
+            for order in sorts {
+                if verdict == 0 { verdict = compare(pages[db], pages[a], pages[b], order) }
+            }
+            if verdict < 0 { .Less } else if verdict > 0 { .Greater } else { a.cmp(b) }
+        })
+    }
+    let ids: Vec<u64> = []
+    for pos in positions { ids.push(pages[pos].id) }
+    std.json.encode(ids)
+}
+
+// Reassigning a status label must include archived records so they remain
+// visible when restored into the board.
+priv fn rename_stage(mut pages: Vec<Page>, db: u64, n: u64, label: str) -> bool {
+    if n >= pages[db].stages.len() || label.trim().is_empty() { return false }
+    let old = pages[db].stages[n].clone()
+    if label == old { return true }
+    if pages[db].stages.contains(label) { return false }
+    let parent = pages[db].id
+    pages[db].stages[n] = label.clone()
+    retarget_rules(mut pages[db], "status", old, label)
+    for row in mut pages {
+        if row.parent == parent && row.stage == old { row.stage = label.clone() }
+    }
+    true
+}
+
+priv fn markdown_row(cells: Vec<str>) -> str {
+    let row = "|"
+    for cell in cells {
+        let value = cell.replace("|", "\\|").replace("\n", "<br>")
+        row.push(" $value |")
+    }
+    row.push("\n")
+    row
+}
+
+priv fn markdown(p: Page, pages: Vec<Page>) -> str {
+    let title = if p.title.is_empty() { "Untitled" } else { p.title }
+    let out = "# $title\n\n"
+    if !p.intro.is_empty() { out.push("${p.intro}\n\n") }
+    if !p.table.is_empty() {
+        out.push("## ${p.table}\n\n")
+        // Creation and edit times are not stored in cells, so they are left out.
+        let shown: Vec<u64> = []
+        for j in 0..p.columns.len() {
+            let kind = if j < p.schema.len() { p.schema[j].kind } else { "text" }
+            if kind != "created" && kind != "edited" { shown.push(j) }
+        }
+        let labels: Vec<str> = [p.primary.clone()]
+        for j in shown { labels.push(p.columns[j].clone()) }
+        labels.push("Status")
+        out.push(markdown_row(labels))
+        out.push(markdown_row(Vec.filled(labels.len(), "---")))
+        for child in pages {
+            if child.parent != p.id || child.trash { continue }
+            let cells: Vec<str> = [child.title.clone()]
+            for j in shown {
+                let cell = child.cells.get_cloned(j) ?? ""
+                let kind = if j < p.schema.len() { p.schema[j].kind } else { "text" }
+                cells.push(if kind == "checkbox" && ticked(cell) { "Yes" }
+                    else if kind == "multi" { cell.replace("\n", ", ") }
+                    else { cell })
+            }
+            cells.push(if child.stage.is_empty() { p.stages[0].clone() } else { child.stage.clone() })
+            out.push(markdown_row(cells))
+        }
+        out.push("\n")
+    }
+    out.push(p.body)
+    out.push("\n")
+    out
+}

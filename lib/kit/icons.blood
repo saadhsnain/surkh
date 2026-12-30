@@ -1,0 +1,51 @@
+/// Icons drawn as canvas strokes, at any size and in any colour.
+namespace kit
+
+/// The stroke of the icons, on the grid of 24.
+pub const STROKE: f32 = 1.8
+/// The length of one piece of a curve on screen, in points.
+const PIECE: f32 = 1.6
+
+/// Draws `icon` into a canvas that is already open: `side` points square, its corner at `x`, `y`.
+/// `stroke_width` is measured on the icon's grid of 24, as in SVG, so it grows with the icon.
+pub fn paint_icon(mut ctx: ui.canvas.Ctx, icon: Icon, x: f32, y: f32, side: f32, color: ui.Color, stroke_width: f32) {
+    let unit = side / 24.0
+    let st = ui.canvas.StrokeStyle { width: stroke_width * unit, ink: color, caps: 1u32 }
+    let shapes = icon_shapes(icon)
+    if icon == .StarFilled { fill(mut ctx, shapes, x, y, unit, color) }
+    let lx: f32 = 0.0
+    let ly: f32 = 0.0
+    walk(shapes, PIECE / unit) { starts, px, py =>
+        let qx = x + px * unit
+        let qy = y + py * unit
+        if !starts { ctx.line(ui.canvas.Pt { x: lx, y: ly }, ui.canvas.Pt { x: qx, y: qy }, st) }
+        lx = qx
+        ly = qy
+    }
+}
+
+/// Fills a shape that can be seen whole from the middle of the grid, as the star can, with a fan of triangles.
+/// Triangles that only touch leave a seam between them, so each edge of the fan is stroked as well.
+priv fn fill(mut ctx: ui.canvas.Ctx, shapes: str, x: f32, y: f32, unit: f32, color: ui.Color) {
+    let middle = ui.canvas.Pt { x: x + 12.0 * unit, y: y + 12.5 * unit }
+    let seam = ui.canvas.StrokeStyle { width: unit, ink: color, caps: 1u32 }
+    let last = middle
+    walk(shapes, 2.0 * PIECE / unit) { starts, px, py =>
+        let next = ui.canvas.Pt { x: x + px * unit, y: y + py * unit }
+        if !starts {
+            ctx.tri_solid(middle, last, next, color, 0u32)
+            ctx.line(middle, next, seam)
+        }
+        last = next
+    }
+}
+
+/// An icon on the open row, column or stack, `x`, `y` from its corner. It is a child node: in a stack it takes no
+/// room from the others, and marks painted on the same group must come before it.
+pub fn icon<M>(mut v: ui.View<M>, which: Icon, x: f32, y: f32, side: f32, color: ui.Color, stroke_width: f32) {
+    let w = x + side
+    let h = y + side
+    v.zstack_box(ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.canvas_static("icon", ui.Size { w, h }) { mut ctx => paint_icon(mut ctx, which, x, y, side, color, stroke_width) }
+    }
+}

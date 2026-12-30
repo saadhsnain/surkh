@@ -1,0 +1,6 @@
+/// The workspace: pages, databases, views, search and Markdown export. It touches no files.
+Package {
+    name: "core"
+    version: "0.1.0"
+    caps: []
+}

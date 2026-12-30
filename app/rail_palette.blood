@@ -1,0 +1,71 @@
+/// Drawing the palette of ⌘K.
+namespace surkh
+
+priv fn typed(move text: str) -> Msg { .Rail { msg: .Query { text } } }
+
+priv fn act_icon(a: Act) -> kit.Icon {
+    match a { .Open { .. } => .FileText, .NewPage => .SquarePen, .Home => .House, .Tasks => .ListChecks, .Appearance => .Moon, .Sidebar => .PanelLeft }
+}
+
+priv fn draw_hit(s: State, at: u64, w: f32, mut v: ui.View<Msg>) {
+    let h = s.rail.palette.hits.get_view(at) ?? return
+    let look = s.look
+    let c = look.color
+    let high = hit_height(h)
+    let act = h.act
+    let on = at == s.rail.palette.chosen
+    let style = v.style(ui.Style { radius: 6.0, bg: if on { .Some(rgb(c.light)) } else { .None }, hover_bg: .Some(if on { rgb(c.light) } else { hover_tint(look) }) })
+    v.stack("r$at", ui.Box { h: .Fixed(high), style }) { mut v =>
+        let ink = rgb(if on { c.active } else { c.ink })
+        let wide = kit.text_width(mut v, h.label, 14.0, slot(.Bold)).ceil() + 2.0
+        let title = std.num.min(wide, std.num.max(w - 140.0, 80.0))
+        kit.label(mut v, h.label, 38.0, 0.0, title, 36.0, 14.0, ink, slot(.Bold), .Left)
+        if !h.path.is_empty() {
+            let room = std.num.max(w - 38.0 - title - 24.0, 0.0)
+            kit.label(mut v, h.path, 50.0 + title, 0.0, room, 36.0, 12.0, rgb(c.muted), slot(.Body), .Right)
+        }
+        if !h.excerpt.is_empty() { kit.label(mut v, h.excerpt, 38.0, 29.0, w - 50.0, 20.0, 12.5, rgb(c.muted), slot(.Body), .Left) }
+        if h.act is .Open { .. } { draw_page_icon(mut v, h.glyph, 12.0, 10.0, 16.0, rgb(c.subtle)) }
+        else { kit.icon(mut v, act_icon(h.act), 12.0, 10.0, 16.0, rgb(c.subtle), kit.STROKE) }
+    }
+    v.on_click(.Rail { msg: .Pick { act } })
+    v.describe(0u8, h.label)
+}
+
+pub fn draw_palette(s: State, mut v: ui.View<Msg>) {
+    let look = s.look
+    let c = look.color
+    let w = std.num.min(600.0, s.width - 40.0)
+    let view = hits_view(s.height)
+    let list = std.num.clamp(s.rail.palette.lines.total(), 40.0, view)
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, if look.dark { 0.5 } else { 0.25 })) })
+    let pad = ui.Insets { left: ((s.width - w) / 2.0).floor(), top: (s.height * 0.12).floor() }
+    v.col("palette", ui.Box { h: .Fill, pad, style: veil }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Rail { msg: .Find })
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Rail { msg: .Find })
+        let style = v.style(ui.Style {
+            radius: 11.0, bg: .Some(rgb(c.surface)), border_w: 1.0, border: .Some(rgb(c.line))
+            shadow_blur: 24.0, shadow_dy: 10.0, shadow_alpha: if look.dark { 0.4 } else { 0.16 }, clip_children: true
+        })
+        v.col("box", ui.Box { w: .Fixed(w), pad: ui.Insets.all(8.0), gap: 6.0, style }) { mut v =>
+            let keys = kit.FieldKeys {
+                enter: .Some(Msg.Rail { msg: .Enter }), escape: .Some(Msg.Rail { msg: .Find })
+                up: .Some(Msg.Rail { msg: .Step { down: false } }), down: .Some(Msg.Rail { msg: .Step { down: true } })
+            }
+            kit.field(mut v, "query", "Search titles, notes and properties…", s.rail.palette.query, .Fill, 40.0, true, kit_look(look), move keys, typed)
+            v.stack("hits", ui.Box { h: .Fixed(list) }) { mut v =>
+                if s.rail.palette.hits.is_empty() {
+                    kit.label(mut v, "No matching pages.", 12.0, 0.0, w - 40.0, 40.0, 14.0, rgb(c.muted), slot(.Body), .Left)
+                } else {
+                    let at = s.rail.palette.lines.shown(list)
+                    v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+                        for i in at.first..at.end { draw_hit(s, i, w - 18.0, mut v) }
+                    }
+                }
+            }
+            v.on_input() { move e => match e.kind { .Wheel { dy, .. } => .Send(.Rail { msg: .ScrollHits { dy } }), _ => .Pass } }
+        }
+        v.on_input() { move e => match e.kind { .Down { .. } | .Wheel { .. } => .Take, _ => .Pass } }
+    }
+    v.on_click(.Rail { msg: .Find })
+}

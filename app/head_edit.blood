@@ -1,0 +1,261 @@
+/// Writing in the title and the intro. They are wrapped text painted by the app, so nothing moves when one gets the
+/// cursor. A `Draft` holds the text while it is written, with the same keys and undo as the page.
+namespace surkh
+
+@derive(Eq)
+pub enum HeadOp {
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Key { op: Op }
+}
+
+fn State.head_text(s: State, part: Part) -> str {
+    match part { .Title => s.head.title.clone(), .Intro => s.head.intro.clone() }
+}
+
+fn State.head_focus(mut s: State, part: Part) {
+    if s.head.focus == .Some(part) { return }
+    s.head.focus = .Some(part)
+    let draft = Draft.new(s.book.current, s.head_text(part))
+    let end = draft.doc.len()
+    s.head.draft = [move draft]
+    s.head.draft[0].go(end, false)
+    s.head.wish_x = .None
+}
+
+fn State.blur_head(mut s: State) {
+    s.head.focus = .None
+    s.head.draft = []
+    s.head.ops = []
+    s.head.held = false
+    s.head.caret = .None
+    s.head.glow = []
+}
+
+fn title_setting(look: theme.Theme) -> rich.Setting { rich.Setting { size: look.text.title, bold: true } }
+fn intro_setting(look: theme.Theme) -> rich.Setting { rich.Setting { size: look.text.body } }
+
+priv fn State.setting(s: State, part: Part) -> rich.Setting {
+    match part { .Title => title_setting(s.look), .Intro => intro_setting(s.look) }
+}
+
+priv fn State.placed(s: State, part: Part) -> Option<rich.Placed> {
+    match part { .Title => s.head.title_lines.get_cloned(0), .Intro => s.head.intro_lines.get_cloned(0) }
+}
+
+/// Keys and letters while the title or intro has the cursor, and the way up from the text into them.
+fn head_input(s: State, e: ui.InputEvent) -> Option<ui.Reply<Msg>> {
+    if s.screen != .Page { return .None }
+    if s.head.focus is .Some(_) {
+        return match e.kind {
+            .Text { text } => .Some(.Send(.Head { msg: .Do { op: .Type { text: text.clone() } } }))
+            .Key { key, .. } => match op_for(key, e.mods) { .Some(op) => .Some(.Send(.Head { msg: .Do { op } })), .None => .None }
+            _ => .None
+        }
+    }
+    let .Key { key, .. } = e.kind else { return .None }
+    if !(key is .Up) || e.mods.cmd || e.mods.shift || e.mods.opt || !s.pane.editing { return .None }
+    let caret = s.caret_rect() ?? return .None
+    let first = s.block_rect(0) ?? return .None
+    if caret.y > first.y + s.look.text.body.line { return .None }
+    .Some(.Send(.Head { msg: .Focus { part: if s.head.intro.is_empty() { .Title } else { .Intro } } }))
+}
+
+priv fn line_of(p: rich.Placed, at: u64, text: str) -> (f32, u64) needs { Ruler } {
+    p.point_of(text, at) { w, size, face => Ruler.width(w, size, face) }
+}
+
+priv fn byte_on(p: rich.Placed, text: str, x: f32, line: u64) -> u64 needs { Ruler } {
+    p.byte_near(text, x, line) { w, size, face => Ruler.width(w, size, face) }
+}
+
+/// Lays out title and intro for the width they have now.
+priv fn State.lay_head(mut s: State) needs { Ruler } {
+    let title = if s.head.focus == .Some(.Title) && s.head.draft.len() == 1 { s.head.draft[0].doc.to_str() } else { s.head.title.clone() }
+    let intro = if s.head.focus == .Some(.Intro) && s.head.draft.len() == 1 { s.head.draft[0].doc.to_str() } else { s.head.intro.clone() }
+    let width = s.text_width()
+    if s.head.laid_title == title && s.head.laid_intro == intro && s.head.laid_width == width && s.head.title_lines.len() == 1 { return }
+    s.head.title_lines = [place(note.Text { plain: title.clone() }, title_setting(s.look), width, s.kind)]
+    s.head.intro_lines = [place(note.Text { plain: intro.clone() }, intro_setting(s.look), width, s.kind)]
+    s.head.laid_title = title
+    s.head.laid_intro = intro
+    s.head.laid_width = width
+}
+
+/// The draft's text goes into the book.
+priv fn State.store_head(mut s: State, part: Part) {
+    if s.head.draft.len() != 1 { return }
+    let text = s.head.draft[0].doc.to_str()
+    if text == s.head_text(part) { return }
+    let id = s.book.current
+    match part {
+        .Title => s.book.set_title(id, text)
+        .Intro => s.book.set_intro(id, text)
+    }
+    s.book.stamp(id, s.wall_ms)
+    s.touch()
+}
+
+/// Leaves the title or intro for what is under it: the intro, or the first line of the text.
+priv fn State.head_next(mut s: State, part: Part) needs { Ruler } {
+    if part == .Title && !s.head.intro.is_empty() {
+        s.head_focus(.Intro)
+        s.head.draft[0].go(0, false)
+        return
+    }
+    s.blur_head()
+    s.lay_head()
+    if s.open_draft() is .Some(i) {
+        let first = s.drafts[i].first_place(0)
+        s.select(first, first)
+    }
+    // The page scrolls only when the first line is out of sight.
+    if s.open_draft() is .Some(i) {
+        s.lay_draft(i)
+        s.follow_caret(i)
+    }
+}
+
+priv fn State.head_key(mut s: State, part: Part, op: Op) needs { Ruler, Board } {
+    let p = s.placed(part) ?? return
+    let text = s.head.draft[0].doc.to_str()
+    let at = s.head.draft[0].sel.caret
+    let one_line = part == .Title
+    let keep_x = false
+    match op {
+        .Type { text: t } => s.head.draft[0].type_text(if one_line { t.replace("\n", " ") } else { t.clone() })
+        .Enter => {
+            if one_line {
+                s.head_next(part)
+                return
+            }
+            s.head.draft[0].type_text("\n")
+        }
+        .Erase { back, word } => s.head.draft[0].erase(back, if word { .Word } else { .Letter })
+        .EraseLine { back } => s.head.draft[0].erase_line(back)
+        .Go { way, extend, word } => {
+            let d_low = s.head.draft[0].low()
+            let d_high = s.head.draft[0].high()
+            let (x, line) = line_of(p, at, text)
+            let want = s.head.wish_x ?? x
+            let to = match way {
+                .Left | .Right => {
+                    let back = way is .Left
+                    if d_low != d_high && !extend && !word { if back { d_low } else { d_high } } else { s.head.draft[0].beside(at, back, if word { .Word } else { .Letter }) }
+                }
+                .Up | .PageUp => {
+                    if line > 0 { keep_x = true; byte_on(p, text, want, line - 1) } else if part == .Intro {
+                        s.head_focus(.Title)
+                        return
+                    } else { 0 }
+                }
+                .Down | .PageDown => {
+                    if line + 1 < p.lines { keep_x = true; byte_on(p, text, want, line + 1) } else {
+                        s.head_next(part)
+                        return
+                    }
+                }
+                .Start => byte_on(p, text, 0.0, line)
+                .End => byte_on(p, text, 100000.0, line)
+                .Top => 0
+                .Bottom => s.head.draft[0].doc.len()
+            }
+            s.head.draft[0].go(to, extend)
+            s.head.wish_x = if keep_x { .Some(want) } else { .None }
+        }
+        .All => {
+            let end = s.head.draft[0].doc.len()
+            s.head.draft[0].go(0, false)
+            s.head.draft[0].go(end, true)
+        }
+        .Copy => { if s.head.draft[0].has_selection() { s.put_clip(s.head.draft[0].selected()) } }
+        .Cut => {
+            if s.head.draft[0].has_selection() {
+                s.put_clip(s.head.draft[0].selected())
+                s.head.draft[0].cut()
+            }
+        }
+        .Paste => {
+            let clip = s.clipboard()
+            s.head.draft[0].paste(if one_line { clip.trim().replace("\r\n", " ").replace("\n", " ") } else { clip })
+        }
+        .Undo => s.head.draft[0].undo()
+        .Redo => s.head.draft[0].redo()
+        .Leave => {
+            s.blur_head()
+            return
+        }
+        .Press { .. } | .Drag { .. } | .DragOn { .. } | .Release | .LeaveBlock | .Indent { .. } | .Wrap { .. } | .Tick { .. } => {}
+    }
+    s.store_head(part)
+}
+
+priv fn State.head_op(mut s: State, op: HeadOp) needs { Ruler, Board } {
+    let part = s.head.focus ?? return
+    if s.head.draft.len() != 1 { return }
+    s.lay_head()
+    match op {
+        .Press { x, y, clicks, extend } => {
+            let p = s.placed(part) ?? return
+            let text = s.head.draft[0].doc.to_str()
+            let line = std.num.min((std.num.max(y, 0.0) / s.setting(part).size.line).to_u64(), p.lines.checked_sub(1) ?? 0)
+            let to = byte_on(p, text, x, line)
+            s.head.draft[0].go(to, extend)
+            if clicks == 2 {
+                let (a, b) = s.head.draft[0].word_at(to)
+                s.head.draft[0].go(a, false)
+                s.head.draft[0].go(b, true)
+            } else if clicks > 2 {
+                let end = s.head.draft[0].doc.len()
+                s.head.draft[0].go(0, false)
+                s.head.draft[0].go(end, true)
+            }
+            s.head.wish_x = .None
+        }
+        .Drag { x, y } => {
+            let p = s.placed(part) ?? return
+            let text = s.head.draft[0].doc.to_str()
+            let line = std.num.min((std.num.max(y, 0.0) / s.setting(part).size.line).to_u64(), p.lines.checked_sub(1) ?? 0)
+            s.head.draft[0].go(byte_on(p, text, x, line), true)
+        }
+        .Key { op: k } => s.head_key(part, k)
+    }
+}
+
+/// Where the cursor and the chosen text of the focused title or intro are.
+priv fn State.mark_head(mut s: State) needs { Ruler } {
+    s.head.caret = .None
+    s.head.glow = []
+    let part = s.head.focus ?? return
+    if s.head.draft.len() != 1 { return }
+    let p = s.placed(part) ?? return
+    let text = s.head.draft[0].doc.to_str()
+    let line_h = s.setting(part).size.line
+    let size = s.setting(part).size.size
+    let (x, line) = line_of(p, s.head.draft[0].sel.caret, text)
+    s.head.caret = .Some(ui.Rect { x, y: line.to_f32() * line_h + (line_h - size * 1.25) / 2.0, w: s.look.space.caret, h: size * 1.25 })
+    let (a, b) = (s.head.draft[0].low(), s.head.draft[0].high())
+    if a == b { return }
+    let (ax, al) = line_of(p, a, text)
+    let (bx, bl) = line_of(p, b, text)
+    for n in al..=bl {
+        let from = if n == al { ax } else { 0.0 }
+        let to = if n == bl { bx } else { line_of(p, byte_on(p, text, 100000.0, n), text).0 + size * 0.3 }
+        s.head.glow.push(ui.Rect { x: from, y: n.to_f32() * line_h, w: std.num.max(to - from, 0.0), h: line_h })
+    }
+}
+
+/// Does what was asked of title and intro since the last frame and lays them out. Call it before the page's own
+/// operations, which tell whether the cursor went elsewhere.
+pub fn State.prepare_head(mut s: State) needs { Ruler, Board } {
+    if s.screen != .Page {
+        s.blur_head()
+        return
+    }
+    if s.pane.editing || (s.ops.any() { op => op is .Press { .. } }) { s.blur_head() }
+    let ops: Vec<HeadOp> = []
+    std.mem.swap(mut ops, mut s.head.ops)
+    for op in ops { s.head_op(op) }
+    s.lay_head()
+    s.mark_head()
+}

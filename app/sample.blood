@@ -1,0 +1,38 @@
+/// The workspace a new notebook starts with.
+namespace surkh
+
+priv fn sample_pages() -> Vec<str> {
+    [
+        "{\"id\":1,\"title\":\"Travel\",\"icon\":\"🌏\",\"body\":\"## Travel plans\\n[Pakistan trip](#2)\\n[Weekend escapes](#7)\"}"
+        "{\"id\":2,\"parent\":1,\"title\":\"Pakistan trip\",\"icon\":\"🇵🇰\",\"favorite\":true,\"cover\":\"hunza\",\"intro\":\"Two weeks from the valleys of Hunza and Skardu down to the sea in Karachi.\",\"table\":\"Itinerary\",\"primary\":\"Destination\",\"columns\":[\"Dates\",\"Accommodation\"],\"stages\":[\"Booked\",\"Planning\",\"To book\"],\"body\":\"## Before departure\\n- [x] Charge the camera batteries\\n- [ ] Book the flight from Skardu to Karachi\\n- [ ] Download offline maps\\n## Places to save\\n- Eagle’s Nest at Duikar for sunset\\n- Burns Road for a late dinner\"}"
+        "{\"id\":3,\"parent\":2,\"title\":\"Islamabad\",\"icon\":\"🕌\",\"cells\":[\"Apr 3 – 4\",\"F-7 guesthouse\"],\"stage\":\"Booked\",\"body\":\"## First evening\\nDrive up to Daman-e-Koh, then dinner in F-7.\\n## Around town\\n- Faisal Mosque\\n- Saidpur village\\n- Lok Virsa museum\"}"
+        "{\"id\":4,\"parent\":2,\"title\":\"Hunza\",\"icon\":\"🏔️\",\"cells\":[\"Apr 5 – 9\",\"Karimabad inn\"],\"stage\":\"Booked\",\"body\":\"## Day plan\\nWalk up to Baltit Fort, then drive to Attabad Lake and the Passu Cones.\"}"
+        "{\"id\":5,\"parent\":2,\"title\":\"Skardu\",\"icon\":\"⛰️\",\"cells\":[\"Apr 10 – 13\",\"Shigar guesthouse\"],\"stage\":\"Planning\",\"body\":\"- [ ] Hire a jeep for Shigar\\n- [ ] Ask about the boat at Upper Kachura Lake\"}"
+        "{\"id\":6,\"parent\":2,\"title\":\"Karachi\",\"icon\":\"🌊\",\"cells\":[\"Apr 14 – 16\",\"Clifton apartment\"],\"stage\":\"To book\",\"body\":\"## Food walk\\nStart at Empress Market and finish on Burns Road.\"}"
+        "{\"id\":7,\"parent\":1,\"title\":\"Weekend escapes\",\"icon\":\"🏕️\",\"body\":\"## Ideas\\n- A morning on the beach at Kund Malir\\n- A night under the stars at Gorakh Hill\"}"
+        "{\"id\":8,\"title\":\"Reading list\",\"icon\":\"📚\",\"favorite\":true,\"table\":\"Books\",\"primary\":\"Book\",\"columns\":[\"Author\"],\"stages\":[\"To read\",\"Reading\",\"Finished\"]}"
+        "{\"id\":9,\"parent\":8,\"title\":\"The Wandering Falcon\",\"icon\":\"📖\",\"stage\":\"Reading\",\"cells\":[\"Jamil Ahmad\"]}"
+        "{\"id\":10,\"parent\":8,\"title\":\"Moth Smoke\",\"icon\":\"📖\",\"stage\":\"To read\",\"cells\":[\"Mohsin Hamid\"]}"
+        "{\"id\":11,\"title\":\"Weekly plan\",\"icon\":\"🗓️\",\"favorite\":true,\"body\":\"## This week\\n- [ ] Plan the northern trip\\n- [ ] Pick a book from the [reading list](#8)\\n## Notes\\n\"}"
+        "{\"id\":12,\"title\":\"Projects\",\"icon\":\"🗂️\",\"table\":\"Projects\",\"columns\":[\"Due date\"]}"
+        "{\"id\":13,\"parent\":12,\"title\":\"Photo journal\",\"icon\":\"📷\",\"stage\":\"In progress\",\"cells\":[\"Apr 30\"],\"body\":\"Select a dozen photographs and write one line about each.\"}"
+        "{\"id\":14,\"title\":\"Quick notes\",\"icon\":\"📝\",\"body\":\"## Scratchpad\\n\"}"
+        "{\"id\":15,\"title\":\"Ideas\",\"icon\":\"💡\",\"body\":\"## Things to try\\n- Make a pocket-sized travel journal\"}"
+        "{\"id\":16,\"title\":\"Recipes\",\"icon\":\"🍳\",\"body\":\"## Pantry\\n- Basmati rice\\n- Chana daal\\n- Desi ghee\"}"
+        "{\"id\":17,\"title\":\"Getting started\",\"icon\":\"👋\",\"body\":\"## Writing in Surkh\\nType / on a blank line to add a heading, list, quote, page link or database. Select text to format it. Click + to write below a block or Option-click to write above it. Drag the six dots to move a block, or click them for actions.\\n## Find your way\\nPress **⌘ K** to search pages or **⌘ N** for a new page. Click a page icon to change it. Use the star to pin a page.\\n## Databases\\nOpen a row to edit its notes. Switch to Board and drag cards between statuses. Click a column name to rename it, change its type or delete it. Click Status to edit its options.\\n## Local copies\\nUse the workspace menu to export your pages or open a backup.\"}"
+    ]
+}
+
+/// The sample, as the text of a workspace file.
+pub fn sample_json() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"pages\":[")
+    let first = true
+    for page in sample_pages() {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str(page)
+    }
+    out.push_str("],\"current\":2,\"expanded\":[1]}")
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,421 @@
+/// A page's text while it is written: the cursor, where it may stand, and undo. The cursor is a byte of the file, and
+/// it only ever stands beside a letter that can be seen: never inside a sign.
+namespace surkh
+
+/// What an edit was, so that undo takes back whole words and not letters.
+@derive(Copy, Eq)
+priv enum Doing { Nothing, Typing, Erasing }
+
+/// One entry for each entry in the document's own history. Edits with the same `group` are undone together.
+@derive(Copy)
+priv struct Trail { group: u64, before: ui.doc.Selection, after: ui.doc.Selection }
+
+pub struct Draft {
+    /// The page's id.
+    id: u64
+    doc: ui.doc.Document
+    /// The text as it was read. It always fits `doc`.
+    note: note.Note
+    sel: ui.doc.Selection = ui.doc.Selection {}
+    /// Where the cursor would like to be when it moves up and down.
+    wish_x: Option<f32> = .None
+    /// The styles for what is typed next, when they were chosen and differ from those around the cursor.
+    pending: Option<u32> = .None
+    /// Where the cursor went when ``` made a code block. A space or Enter typed right then belongs to the ticks.
+    fence: Option<u64> = .None
+    priv trail: Vec<Trail> = []
+    priv undone: Vec<Trail> = []
+    priv group: u64 = 0
+    priv doing: Doing = .Nothing
+}
+
+/// How far back undo goes.
+const UNDO: ui.doc.HistoryLimit = ui.doc.HistoryLimit { edits: 20000, bytes: 16 * 1024 * 1024 }
+
+pub fn Draft.new(id: u64, src: str) -> Draft {
+    let d = Draft { id, note: note.read(src), doc: ui.doc.Document.new(src.clone(), UNDO) }
+    let at = d.settle(0)
+    d.sel = ui.doc.Selection { anchor: at, caret: at }
+    d
+}
+
+pub fn Draft.text(d: Draft) -> view str from { d } { d.doc.text() }
+
+pub fn Draft.low(d: Draft) -> u64 { std.num.min(d.sel.anchor, d.sel.caret) }
+pub fn Draft.high(d: Draft) -> u64 { std.num.max(d.sel.anchor, d.sel.caret) }
+
+pub fn Draft.has_selection(d: Draft) -> bool { d.sel.anchor != d.sel.caret }
+
+// Where the cursor may stand.
+
+/// Whether a block is words that are written where they are seen.
+pub fn is_text(k: note.Kind) -> bool { k is .Para | .Heading { .. } | .Title }
+
+/// Whether a block's letters are the file's own, line by line.
+pub fn is_source(k: note.Kind) -> bool { k is .Code | .Html }
+
+/// Where the words of text block `bi` begin and end, behind their signs.
+pub fn Draft.content(d: Draft, bi: u64) -> (u64, u64) {
+    let b = d.note.blocks.get_view(bi) ?? return (0, 0)
+    let end = if b.map.is_empty() { b.end } else { b.start + b.map[b.map.len() - 1].to_u64() }
+    (std.num.min(b.start + b.lead.to_u64(), end), end)
+}
+
+/// The words of text block `bi` as letters.
+pub fn Draft.letters(d: Draft, bi: u64) -> note.Line {
+    let (from, to) = d.content(bi)
+    note.glyphs(d.doc.text(), from, to)
+}
+
+/// How many letters stand before `at`.
+pub fn index_in(line: note.Line, at: u64) -> u64 {
+    let n: u64 = 0
+    while n < line.glyphs.len() && line.glyphs[n].from < at { n += 1 }
+    n
+}
+
+pub fn seen(line: note.Line) -> str {
+    let s: str = ""
+    for g in line.glyphs { s.push(g.shown) }
+    s
+}
+
+/// The place in the file in front of letter `i`, seen from the letter before it: typing there goes on with its style.
+pub fn Draft.beside_letter(d: Draft, bi: u64, line: note.Line, i: u64) -> u64 {
+    if line.glyphs.is_empty() { return d.content(bi).0 }
+    if i == 0 { line.glyphs[0].from } else { line.glyphs[std.num.min(i, line.glyphs.len()) - 1].to }
+}
+
+/// The nearest letter border at or before `i` that does not cut a sign made of several letters, such as an accent.
+priv fn whole(line: note.Line, i: u64, forward: bool) -> u64 {
+    let words = seen(line)
+    let at = i
+    loop {
+        let byte: u64 = 0
+        for k in 0..at { byte += line.glyphs[k].shown.len() }
+        if ui.doc.boundary(words, byte, .Before) == byte || at == 0 || at == line.glyphs.len() { return at }
+        if forward { at += 1 } else { at -= 1 }
+    }
+    at
+}
+
+/// The place the cursor takes when it is sent to `at`: in front of the same letter, outside every sign.
+pub fn Draft.settle(d: Draft, at: u64) -> u64 {
+    let src = d.doc.text()
+    let p = ui.doc.boundary(src, std.num.min(at, src.len()), .Before)
+    let bi = d.note.block_of(p)
+    let b = d.note.blocks.get_view(bi) ?? return p
+    if b.kind is .Rule | .Embed { return b.end }
+    if b.kind is .Table { .. } { return d.cell_settle(bi, p) }
+    if is_source(b.kind) {
+        let places = b.places(0)
+        return places[note.find_in_text(places, p)]
+    }
+    let line = d.letters(bi)
+    d.beside_letter(bi, line, whole(line, index_in(line, p), false))
+}
+
+/// Whether the cursor may stand at `at` as it is.
+pub fn Draft.is_place(d: Draft, at: u64) -> bool {
+    let src = d.doc.text()
+    if at > src.len() || ui.doc.boundary(src, at, .Before) != at { return false }
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_view(bi) ?? return true
+    if at < b.start || at > b.end { return false }
+    if b.kind is .Rule | .Embed { return at == b.end }
+    if b.kind is .Table { .. } { return d.cell_settle(bi, at) == at }
+    if is_source(b.kind) { return b.places(0).contains(at) }
+    let (from, to) = d.content(bi)
+    if at < from || at > to { return false }
+    let line = d.letters(bi)
+    if line.glyphs.is_empty() || at == to { return true }
+    for g in line.glyphs { if g.from == at || g.to == at { return true } }
+    false
+}
+
+/// Puts the cursor at `at`, which must be a place for it.
+pub fn Draft.go(mut d: Draft, at: u64, extend: bool) {
+    let to = ui.doc.boundary(d.doc.text(), at, .Before)
+    d.sel = ui.doc.Selection { anchor: if extend { d.sel.anchor } else { to }, caret: to }
+    d.pending = .None
+    d.doing = .Nothing
+}
+
+/// The first and the last place in block `bi`. In code they are those of the code, not of its fences.
+pub fn Draft.first_place(d: Draft, bi: u64) -> u64 {
+    let b = d.note.blocks.get_view(bi) ?? return 0
+    if b.kind is .Rule | .Embed { return b.end }
+    if is_source(b.kind) { return b.places(0)[0] }
+    if b.kind is .Table { .. } {
+        let cells = d.cells(bi)
+        return cell_spot(d.cell_letters(cells[0]), cells[0], 0)
+    }
+    let line = d.letters(bi)
+    d.beside_letter(bi, line, 0)
+}
+
+pub fn Draft.last_place(d: Draft, bi: u64) -> u64 {
+    let b = d.note.blocks.get_view(bi) ?? return 0
+    if b.kind is .Rule | .Embed { return b.end }
+    if is_source(b.kind) {
+        let places = b.places(0)
+        return places[places.len() - 1]
+    }
+    if b.kind is .Table { .. } {
+        let cells = d.cells(bi)
+        return d.cell_settle(bi, cells[cells.len() - 1].to)
+    }
+    let line = d.letters(bi)
+    d.beside_letter(bi, line, line.glyphs.len())
+}
+
+/// How far one key reaches.
+@derive(Copy, Eq, Show)
+pub enum Reach { Letter, Word }
+
+/// Letters beyond English count as parts of words.
+priv fn is_word(s: str) -> bool { !s.is_empty() && (s.byte(0) >= 128 || std.text.is_ascii_alnum(s.byte(0)) || s.byte(0) == '_') }
+
+/// The letter border one letter or word before or after `i`.
+pub fn step_in(line: note.Line, i: u64, back: bool, by: Reach) -> u64 {
+    let n = line.glyphs.len()
+    let at = i
+    if by is .Letter {
+        if back { return if at == 0 { 0 } else { whole(line, at - 1, false) } }
+        return if at >= n { n } else { whole(line, at + 1, true) }
+    }
+    if back {
+        while at > 0 && !is_word(line.glyphs[at - 1].shown) { at -= 1 }
+        while at > 0 && is_word(line.glyphs[at - 1].shown) { at -= 1 }
+    } else {
+        while at < n && !is_word(line.glyphs[at].shown) { at += 1 }
+        while at < n && is_word(line.glyphs[at].shown) { at += 1 }
+    }
+    at
+}
+
+/// The place one letter or word before or after `at`, over every sign, and on into the next block.
+pub fn Draft.beside(d: Draft, at: u64, back: bool, by: Reach) -> u64 {
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_view(bi) ?? return at
+    if is_text(b.kind) {
+        let line = d.letters(bi)
+        let i = index_in(line, at)
+        let to = step_in(line, i, back, by)
+        if to != i { return d.beside_letter(bi, line, to) }
+    } else if is_source(b.kind) {
+        let places = b.places(0)
+        let words = b.text.plain
+        let i = note.find_in_text(places, at)
+        let to = i
+        // A tab is four letters on the screen and one in the file.
+        while (if back { to > 0 } else { to < words.len() }) && places[to] == at {
+            to = if by is .Word { word_edge(words, to, if back { 0 } else { words.len() }, back) }
+                else { ui.doc.boundary(words, if back { to - 1 } else { to + 1 }, if back { .Before } else { .After }) }
+        }
+        if places[to] != at { return places[to] }
+    } else if b.kind is .Table { .. } {
+        let cells = d.cells(bi)
+        let k = cell_index(cells, at)
+        let c = cells[k]
+        let line = d.cell_letters(c)
+        if at > c.to && back { return at - 1 }
+        let i = index_in(line, at)
+        let to = step_in(line, i, back, by)
+        if to != i { return cell_spot(line, c, to) }
+        if back && k > 0 { return d.cell_settle(bi, cells[k - 1].to) }
+        if !back && k + 1 < cells.len() { return cell_spot(d.cell_letters(cells[k + 1]), cells[k + 1], 0) }
+    }
+    if back { if bi == 0 { at } else { d.last_place(bi - 1) } } else if bi + 1 >= d.note.blocks.len() { at } else { d.first_place(bi + 1) }
+}
+
+priv fn word_byte(c: u8) -> bool { c >= 128 || std.text.is_ascii_alnum(c) || c == '_' }
+
+priv fn word_edge(src: view str, at: u64, end: u64, back: bool) -> u64 {
+    let i = at
+    if back {
+        while i > end && !word_byte(src.byte(i - 1)) { i -= 1 }
+        while i > end && word_byte(src.byte(i - 1)) { i -= 1 }
+    } else {
+        while i < end && !word_byte(src.byte(i)) { i += 1 }
+        while i < end && word_byte(src.byte(i)) { i += 1 }
+    }
+    i
+}
+
+/// The word around `at`.
+pub fn Draft.word_at(d: Draft, at: u64) -> (u64, u64) {
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_view(bi) ?? return (at, at)
+    if !is_text(b.kind) {
+        let src = d.doc.text()
+        let (from, to) = (at, at)
+        while from > b.start && word_byte(src.byte(from - 1)) { from -= 1 }
+        while to < b.end && word_byte(src.byte(to)) { to += 1 }
+        return (from, to)
+    }
+    let line = d.letters(bi)
+    let i = index_in(line, at)
+    let (from, to) = (i, i)
+    while from > 0 && is_word(line.glyphs[from - 1].shown) { from -= 1 }
+    while to < line.glyphs.len() && is_word(line.glyphs[to].shown) { to += 1 }
+    if from == to { return (at, at) }
+    // Inside the signs on both ends, so that typing over it keeps its style.
+    (line.glyphs[from].from, line.glyphs[to - 1].to)
+}
+
+/// Everything the block at `at` shows.
+pub fn Draft.block_span(d: Draft, at: u64) -> (u64, u64) {
+    let bi = d.note.block_of(at)
+    (d.first_place(bi), d.last_place(bi))
+}
+
+// Changing the text.
+
+/// Every change goes through here: `from..to` becomes `text`, and the cursor goes behind it.
+fn Draft.put(mut d: Draft, from: u64, to: u64, text: str) {
+    if from == to && text.is_empty() { return }
+    let before = d.sel
+    let delta = d.doc.apply(d.doc.rev(), .Replace { selection: ui.doc.Selection { anchor: from, caret: to }, text: text.clone() }) ?? return
+    d.note.update(d.doc.text(), delta.at, to - from, delta.inserted_len)
+    d.wish_x = .None
+    let at = delta.at + delta.inserted_len
+    d.sel = ui.doc.Selection { anchor: at, caret: at }
+    d.trail.push(Trail { group: d.group, before, after: d.sel })
+    d.undone = []
+}
+
+/// `from..to` becomes `text`, touching only the bytes that differ, so that undo keeps little.
+fn Draft.splice(mut d: Draft, from: u64, to: u64, text: str) {
+    let src = d.doc.text()
+    let old = src[from..to]
+    let least = std.num.min(old.len(), text.len())
+    let same: u64 = 0
+    while same < least && old.byte(same) == text.byte(same) { same += 1 }
+    let tail: u64 = 0
+    while tail < least - same && old.byte(old.len() - 1 - tail) == text.byte(text.len() - 1 - tail) { tail += 1 }
+    while same > 0 && !text.is_char_boundary(same) { same -= 1 }
+    while tail > 0 && !text.is_char_boundary(text.len() - tail) { tail -= 1 }
+    d.put(from + same, to - tail, text[same..text.len() - tail].clone())
+}
+
+/// Sets the cursor after an edit, and tells undo's history where it is.
+fn Draft.place(mut d: Draft, anchor: u64, caret: u64) {
+    d.sel = ui.doc.Selection { anchor, caret }
+    if !d.trail.is_empty() && d.trail[d.trail.len() - 1].group == d.group { d.trail[d.trail.len() - 1].after = d.sel }
+}
+
+/// A change can turn letters into signs under the cursor. It then moves on to the next place in its line.
+fn Draft.land(mut d: Draft) {
+    let (a, b) = (d.sel.anchor, d.sel.caret)
+    let to = d.nearest_place(b)
+    let from = if a == b { to } else { d.nearest_place(a) }
+    if from != a || to != b { d.place(from, to) }
+}
+
+priv fn Draft.nearest_place(d: Draft, at: u64) -> u64 {
+    if d.is_place(at) { return at }
+    let src = d.doc.text()
+    let p = at
+    while p < src.len() && src.byte(p) != '\n' {
+        p += 1
+        if d.is_place(p) { return p }
+    }
+    d.settle(at)
+}
+
+/// Starts a new step for undo, unless the same kind of edit goes on.
+fn Draft.begin(mut d: Draft, doing: Doing) {
+    if doing is .Nothing || d.doing != doing { d.group += 1 }
+    d.doing = doing
+}
+
+/// Takes back or does again one entry of the history, and reads what changed.
+priv fn Draft.replay(mut d: Draft, back: bool) -> bool {
+    let len = d.doc.len()
+    let done = if back { d.doc.apply(d.doc.rev(), .Undo) } else { d.doc.apply(d.doc.rev(), .Redo) }
+    let delta = done ?? return false
+    d.note.update(d.doc.text(), delta.at, len + delta.inserted_len - d.doc.len(), delta.inserted_len)
+    d.wish_x = .None
+    d.pending = .None
+    true
+}
+
+pub fn Draft.undo(mut d: Draft) {
+    d.doing = .Nothing
+    if d.trail.is_empty() { return }
+    let group = d.trail[d.trail.len() - 1].group
+    while !d.trail.is_empty() && d.trail[d.trail.len() - 1].group == group {
+        let last = d.trail[d.trail.len() - 1]
+        if !d.replay(true) {
+            // The document forgot its oldest edits.
+            d.trail = []
+            return
+        }
+        d.trail.truncate(d.trail.len() - 1)
+        d.sel = last.before
+        d.undone.push(last)
+    }
+}
+
+pub fn Draft.redo(mut d: Draft) {
+    d.doing = .Nothing
+    if d.undone.is_empty() { return }
+    let group = d.undone[d.undone.len() - 1].group
+    while !d.undone.is_empty() && d.undone[d.undone.len() - 1].group == group {
+        let next = d.undone[d.undone.len() - 1]
+        if !d.replay(false) { return }
+        d.undone.truncate(d.undone.len() - 1)
+        d.sel = next.after
+        d.trail.push(next)
+    }
+}
+
+/// The line ending this file uses.
+fn Draft.line_break(d: Draft) -> str {
+    // The first break says it, without a walk through the whole text for every key.
+    let src = d.doc.text()
+    let i: u64 = 0
+    while i < src.len() && src.byte(i) != '\n' { i += 1 }
+    if i < src.len() && i > 0 && src.byte(i - 1) == '\r' { "\r\n" } else { "\n" }
+}
+
+/// Ticks a task or takes the tick away. Exactly one letter changes, and the cursor stays.
+pub fn Draft.tick(mut d: Draft, block: u64) {
+    let b = d.note.blocks.get_view(block) ?? return
+    let at = b.task_mark(d.doc.text()) ?? return
+    let was = d.sel
+    let on = d.doc.text().byte(at) != ' '
+    d.begin(.Nothing)
+    d.put(at, at + 1, if on { " " } else { "x" })
+    d.place(was.anchor, was.caret)
+}
+
+/// Where `at` is after `from..to` became `n` bytes.
+priv fn place_after(at: u64, from: u64, to: u64, n: u64) -> u64 { if at <= from { at } else if at >= to { at - (to - from) + n } else { from + n } }
+
+/// Replaces `from..to` as a step of its own for undo, and keeps the cursor at its words.
+pub fn Draft.swap(mut d: Draft, from: u64, to: u64, text: str) {
+    let was = d.sel
+    d.begin(.Nothing)
+    d.put(from, to, text)
+    d.pending = .None
+    let n = text.len()
+    d.place(d.settle(place_after(was.anchor, from, to, n)), d.settle(place_after(was.caret, from, to, n)))
+    d.doing = .Nothing
+}
+
+/// Takes over a text that was changed elsewhere, as one step that undo takes back.
+pub fn Draft.sync(mut d: Draft, text: str) {
+    let old = d.doc.to_str()
+    if old == text { return }
+    let least = std.num.min(old.len(), text.len())
+    let same: u64 = 0
+    while same < least && old.byte(same) == text.byte(same) { same += 1 }
+    let tail: u64 = 0
+    while tail < least - same && old.byte(old.len() - 1 - tail) == text.byte(text.len() - 1 - tail) { tail += 1 }
+    // Both cuts must fall between letters.
+    same = ui.doc.boundary(old, same, .Before)
+    let end = ui.doc.boundary(old, old.len() - tail, .After)
+    d.swap(same, end, text[same..text.len() - (old.len() - end)].clone())
+}

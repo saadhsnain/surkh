@@ -1,0 +1,145 @@
+/// The app's look as named values. Views must take every colour and size from here.
+namespace theme
+
+/// Colours as 0xRRGGBB.
+@derive(Eq, Show)
+pub struct Colors {
+    /// The ground of a page.
+    paper: u32
+    /// Menus, popovers and cards.
+    surface: u32
+    /// The sidebar and quiet boxes.
+    panel: u32
+    ink: u32
+    headline: u32
+    soft: u32
+    subtle: u32
+    muted: u32
+    line: u32
+    strong_rule: u32
+    /// Surkh red, for text and small marks.
+    red: u32
+    /// Red behind white letters.
+    button: u32
+    on_button: u32 = 0xffffff
+    /// The chosen row's letters, and links.
+    active: u32
+    /// The chosen row's ground.
+    light: u32
+    /// What a pointed row is tinted with, at `hover_alpha`.
+    hover: u32
+    hover_alpha: f32
+    /// The ground of chosen text in a page.
+    selection: u32
+    code_ground: u32
+    code_type: u32
+    code_keyword: u32
+    code_quoted: u32
+    code_comment: u32
+    added: u32
+    removed: u32
+    /// Charts with more than one row of numbers use these, always in this order. Checked for colour-blind readers.
+    series: [u32; 6]
+}
+
+priv fn dark_colors() -> Colors {
+    Colors {
+        paper: 0x202021, surface: 0x2b2b2d, panel: 0x19191a, ink: 0xebe9e7, headline: 0xfaf9f7, soft: 0xd0cecd, subtle: 0xbcb9b7
+        muted: 0xa6a3a1, line: 0x3a393b, strong_rule: 0x5a595c, red: 0xff757d, button: 0xcc2937, active: 0xff959a, light: 0x49292e
+        hover: 0xffffff, hover_alpha: 0.051, selection: 0x813743, code_ground: 0x19191a, code_type: 0xd0cecd, code_keyword: 0xff959a
+        code_quoted: 0xd9cf9b, code_comment: 0x8e8b89, added: 0x7fc88f, removed: 0xff757d
+        series: [0xff757d, 0x6b93ff, 0x2fb787, 0xdca03c, 0xd97bb0, 0x8e8b89]
+    }
+}
+
+priv fn light_colors() -> Colors {
+    Colors {
+        paper: 0xffffff, surface: 0xffffff, panel: 0xf8f8f7, ink: 0x292828, headline: 0x222122, soft: 0x545251, subtle: 0x676362
+        muted: 0x767372, line: 0xeae8e7, strong_rule: 0xc9c6c5, red: 0xd62b36, button: 0xd62b36, active: 0xbf2430, light: 0xfbe5e6
+        hover: 0x171110, hover_alpha: 0.047, selection: 0xffd7d8, code_ground: 0xf8f8f7, code_type: 0x545251, code_keyword: 0xbf2430
+        code_quoted: 0x7a5d00, code_comment: 0x8a8785, added: 0x1d7a46, removed: 0xc0262f
+        series: [0xd62b36, 0x3b66d6, 0x14805a, 0xa66d00, 0xb83a7c, 0x6b6866]
+    }
+}
+
+/// A text size and its line height, in points.
+@derive(Copy, Eq, Show)
+pub struct TextSize { size: f32, line: f32 }
+
+@derive(Eq, Show)
+pub struct Texts {
+    body: TextSize = TextSize { size: 16.0, line: 26.0 }
+    /// A page's title.
+    title: TextSize = TextSize { size: 40.0, line: 50.0 }
+    heading1: TextSize = TextSize { size: 30.0, line: 39.0 }
+    heading2: TextSize = TextSize { size: 24.0, line: 32.0 }
+    heading3: TextSize = TextSize { size: 20.0, line: 28.0 }
+    table: TextSize = TextSize { size: 14.0, line: 22.0 }
+    code: TextSize = TextSize { size: 14.0, line: 22.0 }
+    sidebar: TextSize = TextSize { size: 14.0, line: 30.0 }
+    /// Controls, menus and the top bar.
+    ui: TextSize = TextSize { size: 14.0, line: 28.0 }
+    small: TextSize = TextSize { size: 12.0, line: 20.0 }
+    /// Numbers and names in charts, and a chart's title.
+    chart: TextSize = TextSize { size: 13.0, line: 19.0 }
+    chart_title: TextSize = TextSize { size: 16.0, line: 26.0 }
+    /// Inline code, as a share of the text around it.
+    inline_code: f32 = 0.875
+}
+
+@derive(Eq, Show)
+pub struct Spaces {
+    /// The page's column, and the room kept beside it.
+    column: f32 = 780.0
+    side: f32 = 64.0
+    side_narrow: f32 = 28.0
+    /// Below this width of the main area the narrow values apply.
+    narrow: f32 = 720.0
+    /// The sidebar and the bar above the page.
+    rail: f32 = 244.0
+    bar: f32 = 46.0
+    note_top: f32 = 16.0
+    note_bottom: f32 = 180.0
+    block: f32 = 10.0
+    tight: f32 = 4.0
+    heading_below: f32 = 8.0
+    heading1_above: f32 = 32.0
+    heading2_above: f32 = 26.0
+    heading3_above: f32 = 20.0
+    list_indent: f32 = 26.0
+    quote_indent: f32 = 20.0
+    code_pad: f32 = 15.0
+    cell_x: f32 = 10.0
+    cell_y: f32 = 8.0
+    rule: f32 = 1.0
+    /// Inside callouts.
+    box_x: f32 = 16.0
+    box_y: f32 = 12.0
+    icon: f32 = 20.0
+    icon_gap: f32 = 10.0
+    icon_line: f32 = 1.6
+    quote_bar: f32 = 3.0
+    highlight: f32 = 3.0
+    /// The cursor's width.
+    caret: f32 = 2.0
+    /// The widest a chart gets, and how high its plot is.
+    chart: f32 = 780.0
+    plot: f32 = 260.0
+    corner: f32 = 6.0
+    row_corner: f32 = 4.0
+}
+
+/// Movement, in seconds.
+@derive(Copy, Eq, Show)
+pub struct Motion { gentle: f32 = 0.18 }
+
+@derive(Eq, Show)
+pub struct Theme { dark: bool, color: Colors, text: Texts = Texts {}, space: Spaces = Spaces {}, motion: Motion = Motion {} }
+
+pub fn Theme.dark() -> Theme { Theme { dark: true, color: dark_colors() } }
+
+pub fn Theme.light() -> Theme { Theme { dark: false, color: light_colors() } }
+
+pub fn Theme.heading(t: Theme, level: u64) -> TextSize {
+    if level <= 1 { t.text.heading1 } else if level == 2 { t.text.heading2 } else { t.text.heading3 }
+}

@@ -1,0 +1,399 @@
+/// What keys and the pointer do to the open page.
+namespace surkh
+
+@derive(Copy, Eq, Show)
+pub enum Way { Left, Right, Up, Down, Start, End, Top, Bottom, PageUp, PageDown }
+
+@derive(Eq, Show)
+pub enum Op {
+    /// The pointer went down at a point of the text's column.
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    /// The pointer is held beyond the edge and has not moved: the page scrolls on.
+    DragOn
+    Release
+    Go { way: Way, extend: bool, word: bool }
+    Type { text: str }
+    Enter
+    /// Writing goes on under the code or table that holds the cursor.
+    LeaveBlock
+    Erase { back: bool, word: bool }
+    /// Cmd+Backspace and Cmd+Delete.
+    EraseLine { back: bool }
+    Indent { back: bool }
+    Wrap { sign: str }
+    All
+    Copy
+    Cut
+    Paste
+    Undo
+    Redo
+    Tick { start: u64 }
+    Leave
+}
+
+/// The clipboard.
+pub service Board {
+    fn read() -> str
+    fn write(text: str)
+}
+
+pub layer Board.Window(host: u64): Board needs { ui.WindowHost } {
+    fn read() -> str { ui.engine.host_clipboard_read(host) ?? "" }
+    fn write(text: str) { let _ = ui.engine.host_clipboard_write(host, text) }
+}
+
+fn State.put_clip(mut s: State, text: str) needs { Board } {
+    if s.own_clipboard is .Some(_) { s.own_clipboard = .Some(text.clone()) } else { Board.write(text) }
+}
+
+fn State.clipboard(s: State) -> str needs { Board } {
+    if s.own_clipboard is .Some(t) { t.clone() } else { Board.read() }
+}
+
+/// Which text the reader shows, and what the cursor changes about it.
+@derive(Copy, Eq)
+pub struct Shown { rev: Option<u64> = .None, face: Option<(u64, u64)> = .None }
+
+/// `x` and `y` are where the pointer went down; `at_x` and `at_y` where a drag last was.
+@derive(Copy)
+pub struct Press { held: bool = false, x: f32 = 0.0, y: f32 = 0.0, moved: bool = false, at_x: f32 = 0.0, at_y: f32 = 0.0 }
+
+/// What happens in the main area. `write` sees every key, letter and pointer event first.
+fn note_input(s: State, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let offered: Option<Msg> = match e.kind {
+        .Key { key, .. } => write_key(s, key, e.mods)
+        .Text { text } => write_text(s, text)
+        .Down { .. } | .Up { .. } | .Move | .Leave | .Cancel | .Wheel { .. } => write_pointer(s, e)
+        _ => .None
+    }
+    if offered is .Some(msg) { return .Send(msg.clone()) }
+    if head_input(s, e) is .Some(reply) { return reply }
+    let (left, _) = s.column()
+    match e.kind {
+        .Wheel { dy, .. } => .Send(.ScrollNote { dy })
+        .Down { button: .Left, clicks } => .Send(.Edit { op: .Press { x: e.x - left, y: e.y, clicks, extend: e.mods.shift } })
+        .Move => if s.pane.press.held { .Send(.Edit { op: .Drag { x: e.x - left, y: e.y } }) } else { .Pass }
+        .Up { .. } | .Cancel => if s.pane.press.held { .Send(.Edit { op: .Release }) } else { .Pass }
+        .Text { text } => if s.pane.editing { .Send(.Edit { op: .Type { text: text.clone() } }) } else { .Pass }
+        .Key { key, .. } => if s.pane.editing { match op_for(key, e.mods) { .Some(op) => .Send(.Edit { op }), .None => .Pass } } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// The keys that work in the text, as on macOS.
+fn op_for(key: ui.KeyIn, m: ui.Mods) -> Option<Op> {
+    match key {
+        .Left => .Some(.Go { way: if m.cmd { .Start } else { .Left }, extend: m.shift, word: m.opt })
+        .Right => .Some(.Go { way: if m.cmd { .End } else { .Right }, extend: m.shift, word: m.opt })
+        .Up => .Some(.Go { way: if m.cmd { .Top } else { .Up }, extend: m.shift, word: false })
+        .Down => .Some(.Go { way: if m.cmd { .Bottom } else { .Down }, extend: m.shift, word: false })
+        .Home => .Some(.Go { way: if m.cmd { .Top } else { .Start }, extend: m.shift, word: false })
+        .End => .Some(.Go { way: if m.cmd { .Bottom } else { .End }, extend: m.shift, word: false })
+        .PageUp => .Some(.Go { way: .PageUp, extend: m.shift, word: false })
+        .PageDown => .Some(.Go { way: .PageDown, extend: m.shift, word: false })
+        .Backspace => .Some(if m.cmd { .EraseLine { back: true } } else { .Erase { back: true, word: m.opt } })
+        .Delete => .Some(if m.cmd { .EraseLine { back: false } } else { .Erase { back: false, word: m.opt } })
+        .Enter => .Some(if m.cmd { .LeaveBlock } else { .Enter })
+        .Tab => if m.cmd { .None } else { .Some(.Indent { back: m.shift }) }
+        .Space => if m.cmd { .None } else { .Some(.Type { text: " " }) }
+        .Escape => .Some(.Leave)
+        .Char { ch } => if m.cmd && !m.opt {
+            match std.text.lower(std.text.from_scalar(ch)) {
+                "a" => .Some(.All)
+                "c" => .Some(.Copy)
+                "x" => .Some(.Cut)
+                "v" => .Some(.Paste)
+                "z" => .Some(if m.shift { .Redo } else { .Undo })
+                "b" => .Some(.Wrap { sign: "**" })
+                "i" => .Some(.Wrap { sign: "*" })
+                "e" => .Some(.Wrap { sign: "`" })
+                "s" => if m.shift { .Some(.Wrap { sign: "~~" }) } else { .None }
+                "u" => .Some(.Wrap { sign: "<u>" })
+                "h" => if m.shift { .Some(.Wrap { sign: "==" }) } else { .None }
+                _ => .None
+            }
+        } else { .None }
+        _ => .None
+    }
+}
+
+/// The draft of the page on show.
+pub fn State.open_draft(s: State) -> Option<u64> {
+    if s.screen != .Page { return .None }
+    s.drafts.find_index() { d => d.id == s.pane.reader.page.id }
+}
+
+/// Puts in what was typed since the last frame, when the page is about to go before the next one.
+priv fn State.type_pending(mut s: State) {
+    let i = s.open_draft() ?? return
+    let rev = s.drafts[i].doc.rev()
+    for op in s.ops {
+        match op {
+            .Type { text } => s.drafts[i].type_text(text)
+            .Enter => s.drafts[i].enter()
+            .LeaveBlock => s.drafts[i].leave_block()
+            .Erase { back, word } => s.drafts[i].erase(back, if word { .Word } else { .Letter })
+            _ => {}
+        }
+    }
+    if s.drafts[i].doc.rev() != rev { s.store_draft(i) }
+}
+
+/// The cursor leaves the text.
+fn State.stop_writing(mut s: State) {
+    s.type_pending()
+    let was = s.pane.editing
+    s.ops = []
+    s.pane.editing = false
+    s.pane.press = Press {}
+    if was && s.open_draft() is .Some(i) {
+        s.drafts[i].go(s.drafts[i].sel.caret, false)
+        s.show_draft(i)
+    }
+}
+
+/// What the cursor changes about the page, while it is in the text.
+priv fn State.face(s: State, i: u64) -> Option<Face> {
+    if !s.pane.editing { return .None }
+    face_of(s.drafts[i].note, s.drafts[i].sel.caret)
+}
+
+/// Brings the reader up to date with the draft.
+fn State.show_draft(mut s: State, i: u64) {
+    let face = s.face(i)
+    let seen: Option<(u64, u64)> = match face { .Some(f) => .Some((f.block, f.what)), .None => .None }
+    let want = Shown { rev: .Some(s.drafts[i].doc.rev()), face: seen }
+    if want == s.pane.shown { return }
+    s.pane.shown = want
+    let page = make_page(s.drafts[i].note, s.drafts[i].id, s.book, face)
+    s.pane.reader.blank = s.drafts[i].doc.len() == 0
+    s.pane.reader.change(move page, s.view_height(), s.look)
+}
+
+/// Does everything that was asked since the last frame, in order.
+pub fn State.run_ops(mut s: State) needs { Ruler, Board } {
+    if s.ops.is_empty() { return }
+    let all: Vec<Op> = []
+    std.mem.swap(mut all, mut s.ops)
+    let follow = false
+    let done = false
+    for op in move all {
+        let .Some(i) = s.open_draft() else { break }
+        // Copying, letting go and ticking leave the view where it is.
+        if !(op is .Copy || op is .Release || op is .Tick { .. }) { follow = true }
+        s.run_op(i, op)
+        done = true
+    }
+    if !done { return }
+    let i = s.open_draft() ?? return
+    s.lay_draft(i)
+    if follow { s.follow_caret(i) }
+    s.write_after_edit()
+}
+
+/// Shows the draft as it is now, with its rows laid out. When only the cursor moved to another piece, it stays at
+/// its height on the screen, and the text around it moves instead.
+fn State.lay_draft(mut s: State, i: u64) needs { Ruler } {
+    let seen: Option<(u64, u64)> = match s.face(i) { .Some(f) => .Some((f.block, f.what)), .None => .None }
+    let moved = s.pane.shown.rev == .Some(s.drafts[i].doc.rev()) && s.pane.shown.face != seen
+    let hold: Option<f32> = if moved { s.caret_height(i) } else { .None }
+    s.show_draft(i)
+    let (width, view) = (s.text_width(), s.view_height())
+    s.pane.reader.prepare(width, view, s.pics, s.kind, s.look)
+    if hold is .Some(y) && y >= 0.0 && y <= view && s.caret_height(i) is .Some(now) {
+        let _ = s.pane.reader.list.scroll_by(now - y)
+        s.pane.reader.prepare(width, view, s.pics, s.kind, s.look)
+    }
+}
+
+/// How far below the top of the view the cursor is.
+priv fn State.caret_height(mut s: State, i: u64) -> Option<f32> needs { Ruler } {
+    if s.pane.reader.rows.is_empty() { return .None }
+    let p = s.pane.reader.point_of(s.drafts[i].sel.caret, s.pics, s.kind, s.look) ?? return .None
+    .Some(ui.engine.points(s.pane.reader.list.rows.top(p.row) - s.pane.reader.list.offset()) + p.y)
+}
+
+/// Scrolls just far enough to show the cursor.
+fn State.follow_caret(mut s: State, i: u64) needs { Ruler } {
+    if !s.pane.editing { return }
+    let view = s.view_height()
+    let y = s.caret_height(i) ?? return
+    let line = s.look.text.body.line
+    if y < line { let _ = s.pane.reader.list.scroll_by(y - line) }
+    else if y > view - 2.0 * line { let _ = s.pane.reader.list.scroll_by(y - view + 2.0 * line) }
+    let width = s.text_width()
+    s.pane.reader.prepare(width, view, s.pics, s.kind, s.look)
+}
+
+/// Places the cursor and the chosen text for the next frame.
+fn State.mark_draft(mut s: State) needs { Ruler } {
+    s.pane.reader.caret = .None
+    s.pane.reader.glow = []
+    if !s.pane.editing || s.pane.reader.rows.is_empty() { return }
+    let i = s.open_draft() ?? return
+    s.pane.reader.mark_places(s.drafts[i].sel, s.pics, s.kind, s.look)
+}
+
+/// The byte under a point of the view.
+priv fn State.byte_under(mut s: State, x: f32, y: f32) -> u64 needs { Ruler } {
+    let down = ui.engine.points(s.pane.reader.list.offset()) + y
+    s.pane.reader.byte_at(x, down, s.pics, s.kind, s.look)
+}
+
+/// A pointer that moved less than this since it went down did not mean to choose text.
+const STILL: f32 = 4.0
+
+priv fn State.is_below_text(s: State, y: f32) -> bool {
+    let n = s.pane.reader.rows.len()
+    if n == 0 { return false }
+    let box = s.block_rect(s.pane.reader.rows[n - 1].block) ?? return false
+    y + s.look.space.bar > box.y + box.h
+}
+
+priv fn State.run_op(mut s: State, i: u64, op: Op) needs { Ruler, Board } {
+    let rev = s.drafts[i].doc.rev()
+    match op {
+        .Press { x, y, clicks, extend } => {
+            s.lay_draft(i)
+            // A click on the room above the text belongs to what is drawn there.
+            if ui.engine.points(s.pane.reader.list.offset()) + y < s.pane.reader.head { return }
+            // Below the text, the cursor goes to its end; under code or a table, to a new line there.
+            if s.is_below_text(y) {
+                s.drafts[i].open_end()
+                s.lay_draft(i)
+            }
+            let at = if s.is_below_text(y) { s.drafts[i].last_place(s.drafts[i].note.blocks.len() - 1) } else { s.drafts[i].settle(s.byte_under(x, y)) }
+            s.pane.press = Press { held: true, x, y, at_x: x, at_y: y }
+            let more = extend && s.pane.editing
+            s.pane.editing = true
+            s.drafts[i].go(at, more)
+            s.drafts[i].wish_x = .None
+            if clicks == 2 {
+                let (a, b) = s.drafts[i].word_at(at)
+                s.drafts[i].go(a, false)
+                s.drafts[i].go(b, true)
+            } else if clicks > 2 {
+                let (a, b) = s.drafts[i].block_span(at)
+                s.drafts[i].go(a, false)
+                s.drafts[i].go(b, true)
+            }
+        }
+        .Drag { x, y } => {
+            if !s.pane.press.held || (!s.pane.press.moved && std.f32.abs(x - s.pane.press.x) < STILL && std.f32.abs(y - s.pane.press.y) < STILL) { return }
+            s.pane.press.moved = true
+            s.pane.press.at_x = x
+            s.pane.press.at_y = y
+            s.drag_to(i, x, y)
+        }
+        .DragOn => { if s.pane.press.held && s.pane.press.moved { s.drag_to(i, s.pane.press.at_x, s.pane.press.at_y) } }
+        .Release => { s.pane.press.held = false }
+        .Go { way, extend, word } => s.move_caret(i, way, extend, word)
+        .Type { text } => s.drafts[i].type_text(text)
+        .Enter => s.drafts[i].enter()
+        .LeaveBlock => s.drafts[i].leave_block()
+        .Erase { back, word } => s.drafts[i].erase(back, if word { .Word } else { .Letter })
+        .EraseLine { back } => s.drafts[i].erase_line(back)
+        .Indent { back } => s.drafts[i].indent(back)
+        .Wrap { sign } => s.drafts[i].wrap(sign)
+        .All => {
+            let (a, b) = (s.drafts[i].first_place(0), s.drafts[i].last_place(s.drafts[i].note.blocks.len() - 1))
+            s.drafts[i].go(a, false)
+            s.drafts[i].go(b, true)
+        }
+        .Copy => { if s.drafts[i].has_selection() { s.put_clip(s.drafts[i].selected()) } }
+        .Cut => {
+            if s.drafts[i].has_selection() {
+                s.put_clip(s.drafts[i].selected())
+                s.drafts[i].cut()
+            }
+        }
+        .Paste => {
+            let text = s.clipboard()
+            s.drafts[i].paste(text)
+        }
+        .Undo => s.drafts[i].undo()
+        .Redo => s.drafts[i].redo()
+        .Tick { start } => {
+            let found = s.drafts[i].note.blocks.find_index() { b => b.start == start && b.marker != .None }
+            if found is .Some(b) { s.drafts[i].tick(b) }
+        }
+        .Leave => {
+            if s.drafts[i].has_selection() {
+                let at = s.drafts[i].sel.caret
+                s.drafts[i].go(at, false)
+            }
+            s.pane.editing = false
+        }
+    }
+    if s.drafts[i].doc.rev() != rev {
+        s.pane.copied = .None
+        s.store_draft(i)
+    }
+}
+
+/// Chooses up to a point of the view. Beyond its edge the page scrolls along.
+priv fn State.drag_to(mut s: State, i: u64, x: f32, y: f32) needs { Ruler } {
+    s.lay_draft(i)
+    let view = s.view_height()
+    if y < 0.0 || y > view {
+        let _ = s.pane.reader.list.scroll_by(std.num.clamp(if y < 0.0 { y } else { y - view }, -60.0, 60.0))
+        s.pane.reader.prepare(s.text_width(), view, s.pics, s.kind, s.look)
+    }
+    let at = s.drafts[i].settle(s.byte_under(x, std.num.clamp(y, 0.0, view)))
+    s.drafts[i].go(at, true)
+}
+
+/// Whether a folded callout hides the block that holds `at`.
+priv fn State.folded_away(s: State, i: u64, at: u64) -> bool {
+    let block = s.drafts[i].note.block_of(at)
+    !s.pane.reader.rows.is_empty() && !s.pane.reader.rows.any({ r => r.block == block })
+}
+
+priv fn State.move_caret(mut s: State, i: u64, way: Way, extend: bool, word: bool) needs { Ruler } {
+    let at = s.drafts[i].sel.caret
+    match way {
+        .Left | .Right => {
+            let back = way is .Left
+            let by: Reach = if word { .Word } else { .Letter }
+            // An arrow first gives up the choice, at its near side.
+            let to = if s.drafts[i].has_selection() && !extend && !word { if back { s.drafts[i].low() } else { s.drafts[i].high() } } else { s.drafts[i].beside(at, back, by) }
+            while s.folded_away(i, to) {
+                let next = s.drafts[i].beside(to, back, by)
+                if next == to { break }
+                to = next
+            }
+            s.drafts[i].go(to, extend)
+            s.drafts[i].wish_x = .None
+        }
+        .Top | .Bottom => {
+            let to = if way is .Top { s.drafts[i].first_place(0) } else { s.drafts[i].last_place(s.drafts[i].note.blocks.len() - 1) }
+            s.drafts[i].go(to, extend)
+            s.drafts[i].wish_x = .None
+        }
+        _ => {
+            s.lay_draft(i)
+            let here = s.pane.reader.point_of(at, s.pics, s.kind, s.look) ?? return
+            let x = s.drafts[i].wish_x ?? here.x
+            let to = match way {
+                .Start | .End => s.pane.reader.line_side(here, way is .End, s.pics, s.kind, s.look)
+                .Up | .Down => match s.pane.reader.byte_beside(here, x, way is .Up, s.pics, s.kind, s.look) {
+                    .Some(b) => b
+                    .None => if way is .Up { s.drafts[i].first_place(0) } else {
+                        if !extend { s.drafts[i].open_end() }
+                        s.drafts[i].last_place(s.drafts[i].note.blocks.len() - 1)
+                    }
+                }
+                _ => {
+                    let y = s.caret_height(i) ?? 0.0
+                    let by = s.view_height() * if way is .PageUp { -0.9 } else { 0.9 }
+                    let _ = s.pane.reader.list.scroll_by(by)
+                    s.pane.reader.prepare(s.text_width(), s.view_height(), s.pics, s.kind, s.look)
+                    s.byte_under(x, std.num.clamp(y, 0.0, s.view_height() - 1.0))
+                }
+            }
+            s.drafts[i].go(s.drafts[i].settle(to), extend)
+            s.drafts[i].wish_x = if way is .Start | .End { .None } else { .Some(x) }
+        }
+    }
+}

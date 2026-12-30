@@ -1,0 +1,119 @@
+namespace rich
+
+// Every letter is 0.5 per point, so 10 wide at size 20.
+priv fn set20() -> Setting { Setting { size: theme.TextSize { size: 20.0, line: 30.0 }, inline_code: 0.5 } }
+
+priv fn put(src: str, width: f32) -> (note.Text, Placed) {
+    let text = note.read(src).blocks[0].text.clone()
+    let p = place(text, set20(), width, Advances.fixed(0.5))
+    (move text, move p)
+}
+
+priv fn lines_of(t: note.Text, p: Placed) -> Vec<str> {
+    let out: Vec<str> = ["" for _ in 0..p.lines]
+    for r in p.runs { out[r.line.to_u64()].push(t.plain[r.start.to_u64()..r.end.to_u64()]) }
+    out
+}
+
+test "lines break between words" {
+    let (t, p) = put("one two three", 80.0)
+    assert lines_of(t, p) == ["one two", "three"]
+    assert p.height() == 60.0
+}
+
+test "a word that is too long is cut" {
+    let (t, p) = put("abcdefghij k", 40.0)
+    assert lines_of(t, p) == ["abcd", "efgh", "ij k"]
+}
+
+test "styles get their own run, size and mark" {
+    let (t, p) = put("a **b** `cd` [e](x)", 400.0)
+    assert lines_of(t, p) == ["a b cd e"]
+    assert [r.face for r in p.runs] == [Face.Body, .Bold, .Body, .Code, .Body, .Body]
+    // The code is half as big, so 5 per letter.
+    assert p.runs[3].w == 10.0 && p.runs[4].x == 50.0
+    assert p.mark_at(22.0, 5.0) == .Some(0)
+    assert p.mark_at(2.0, 5.0) == .None
+    assert p.mark_at(65.0, 29.0) == .Some(2)
+    assert p.mark_at(65.0, 31.0) == .None
+}
+
+test "empty text keeps one line" {
+    let p = place(note.Text {}, set20(), 100.0, Advances.fixed(0.5))
+    assert p.lines == 1 && p.runs.is_empty()
+}
+
+test "emoji and other scripts are never cut inside a letter" {
+    let (t, p) = put("👩‍🌾🌱 আকাশ ééé 🇧🇩🇧🇩🇧🇩", 25.0)
+    for r in p.runs {
+        assert t.plain.is_char_boundary(r.start.to_u64()) && t.plain.is_char_boundary(r.end.to_u64())
+    }
+    assert p.lines > 2
+}
+
+test "settling puts runs edge to edge with real widths" {
+    let (t, p) = put("aa **bb** cc", 60.0)
+    p.settle(t) { s, _, _ => s.len().to_f32() }
+    assert [r.x for r in p.runs] == [0.0, 3.0, 0.0]
+}
+
+test "runs can be found by line" {
+    let (_, p) = put("one two three four five", 50.0)
+    let (from, to) = p.runs_between(1, 3)
+    assert from == 1 && to == 3
+}
+
+test "lines move to the right or the middle, each by its own free space" {
+    let p = Placed { line: 10.0, lines: 2, runs: [
+        Run { x: 0.0, w: 30.0, line: 0u32, start: 0u32, end: 3u32, size: 10.0, face: .Body },
+        Run { x: 30.0, w: 20.0, line: 0u32, start: 3u32, end: 5u32, size: 10.0, face: .Bold },
+        Run { x: 0.0, w: 10.0, line: 1u32, start: 6u32, end: 7u32, size: 10.0, face: .Body },
+    ] }
+    p.align(100.0, .Right)
+    assert [r.x for r in p.runs] == [50.0, 80.0, 90.0]
+    assert p.line_of(4) == 0 && p.line_of(6) == 1 && p.line_of(99) == 1
+    assert p.byte_at(1) == 6 && p.byte_at(0) == 0
+}
+
+test "points and letters answer each other" {
+    let text = note.Text { plain: "one two three", marks: [note.Inline { start: 4, end: 7, style: note.Style { bold: true } }] }
+    let set = Setting { size: theme.TextSize { size: 10.0, line: 20.0 } }
+    let each = Advances.fixed(1.0)
+    // Room for eight letters: "one two " and "three".
+    let p = place(text, set, 85.0, each)
+    assert p.lines == 2
+    for at in 0..=text.plain.len() {
+        let (x, line) = p.point_of(text.plain, at) { s, size, _ => std.text.char_count(s).to_f32() * size }
+        let back = p.byte_near(text.plain, x + 2.0, line) { s, size, _ => std.text.char_count(s).to_f32() * size }
+        assert back == at
+    }
+    let far = p.byte_near(text.plain, 900.0, 0) { s, size, _ => std.text.char_count(s).to_f32() * size }
+    assert far == 7
+    let none = place(note.Text {}, set, 85.0, each)
+    assert none.byte_near("", 5.0, 0) { _, _, _ => 1.0 } == 0
+}
+
+test "the cursor stands on lines without letters" {
+    let text = note.Text { plain: "\none\n\n\ntwo\n\n" }
+    let p = place(text, Setting { size: theme.TextSize { size: 10.0, line: 20.0 } }, 500.0, Advances.fixed(1.0))
+    let lines: Vec<u64> = []
+    for at in 0..=text.plain.len() {
+        let (x, line) = p.point_of(text.plain, at) { s, size, _ => std.text.char_count(s).to_f32() * size }
+        lines.push(line)
+        assert p.byte_near(text.plain, x, line) { s, size, _ => std.text.char_count(s).to_f32() * size } == at
+    }
+    assert lines == [0, 1, 1, 1, 1, 2, 3, 4, 4, 4, 4, 5, 6] && p.lines == 7
+}
+
+test "a formula takes the room it needs, and the words after it stay in place" {
+    let text = note.read("ab $$x^2 + y$$ cd **ef**").blocks[0].text.clone()
+    let p = place(text, set20(), 200.0, Advances.fixed(0.5), [55.0, 0.0])
+    assert lines_of(text, p) == ["ab x^2 + y cd ef"]
+    let i = p.runs.find_index() { r => r.face is .Math } ?? 99
+    assert p.runs[i].w == 55.0 && p.runs[i].x == 30.0 && p.runs[i + 1].x == 85.0
+    p.settle(text) { _, _, _ => 7.0 }
+    assert p.runs[i].w == 55.0
+    // Without a width the source is shown.
+    let raw = place(text, set20(), 200.0, Advances.fixed(0.5))
+    assert raw.runs[i].face is .Code && lines_of(text, raw) == lines_of(text, p)
+}

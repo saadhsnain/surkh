@@ -1,0 +1,99 @@
+/// A page's Markdown ready to be shown: its links are checked against the book.
+namespace surkh
+
+pub struct Page { id: u64 = 0, note: note.Note = note.Note {} }
+
+/// The page a link like `#12` means.
+pub fn page_of(url: str) -> Option<u64> {
+    if url.len() < 2 || !url.starts_with("#") { return .None }
+    let n = try { std.num.parse_u64(url[1..].clone())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if n == 0 { .None } else { .Some(n) }
+}
+
+priv fn is_web(url: str) -> bool {
+    let u = std.text.lower(url)
+    u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:")
+}
+
+/// Gives every link its final meaning: a web address, a page that exists (`.Note` with `#id`), or nothing.
+priv fn check_links(mut t: note.Text, book: core.Book) {
+    for m in mut t.marks {
+        m.link = match m.link {
+            .Web { url } => match page_of(url) {
+                .Some(id) => if book.has(id) { note.Link.Note { target: url.clone() } } else { .Missing }
+                .None => if is_web(url) { note.Link.Web { url: url.clone() } } else { .Missing }
+            }
+            .Note { .. } | .Missing => .Missing
+            .None => .None
+        }
+    }
+}
+
+/// What the cursor changes about one block: how it looks while it is written in.
+pub struct Face {
+    block: u64
+    /// 1 for a diagram, chart or formula that shows its code, 2 for the empty line that waits for words, or 3 and on
+    /// for the formula with this mark, which shows its source.
+    what: u64
+}
+
+/// What the cursor at `at` changes, if anything.
+pub fn face_of(n: note.Note, at: u64) -> Option<Face> {
+    let i = n.block_of(at)
+    let b = n.blocks.get_view(i) ?? return .None
+    if draws_picture(b) { return .Some(Face { block: i, what: 1 }) }
+    if b.kind is .Para && b.marker is .None && b.quote == 0 && b.text.plain.is_empty() { return .Some(Face { block: i, what: 2 }) }
+    if b.cells.is_empty() {
+        for k in 0..b.text.marks.len() {
+            let m = b.text.marks.get_view(k) ?? break
+            if !m.style.math || m.end == m.start || m.end >= b.map.len() { continue }
+            if at >= b.start + b.map[m.start].to_u64() && at <= b.start + b.map[m.end - 1].to_u64() + 1 { return .Some(Face { block: i, what: 3 + k }) }
+        }
+    }
+    .None
+}
+
+/// The hint of a diagram, chart or formula while its code is shown in place of the picture.
+pub const CODE_SHOWN: str = "code"
+
+/// What an empty line says while it waits for words.
+priv fn hint_of(b: note.Block, waiting: bool) -> str {
+    if !b.text.plain.is_empty() { return "" }
+    match b.kind {
+        .Heading { level } => "Heading $level"
+        .Para => match b.marker {
+            .Task { .. } => "To-do"
+            .Bullet | .Number { .. } => "List"
+            .None => if waiting { "Type '/' for commands" } else { "" }
+        }
+        _ => ""
+    }
+}
+
+/// Embedded pictures are shown when they are files; anything else says why not.
+priv fn check_embed(mut b: note.Block) {
+    let url = std.text.lower(b.target)
+    if url.starts_with("http:") || url.starts_with("https:") {
+        b.text = note.Text { plain: "Pictures from the web are not loaded: ${b.target}" }
+        b.target = ""
+    }
+}
+
+/// Makes the page for a text that was read before. A page without text still has one empty block, so that it can be
+/// clicked, scrolled and written in.
+pub fn make_page(n: note.Note, id: u64, book: core.Book, face: Option<Face>) -> Page {
+    let page = Page { id, note: note.Note { groups: n.groups.clone() } }
+    for i in 0..n.blocks.len() {
+        let b = n.blocks[i].clone()
+        let what: u64 = 0
+        if face is .Some(f) && f.block == i { what = f.what }
+        check_links(mut b.text, book)
+        for c in mut b.cells { check_links(mut c, book) }
+        if b.kind is .Embed { check_embed(mut b) }
+        if what >= 3 && what - 3 < b.text.marks.len() { b.text.marks[what - 3].style = note.Style { code: true } }
+        b.hint = if what == 1 { CODE_SHOWN } else { hint_of(b, what == 2) }
+        page.note.blocks.push(move b)
+    }
+    if page.note.blocks.is_empty() { page.note.blocks.push(note.Block { kind: .Para, start: 0, end: 0, map: [0] }) }
+    page
+}

@@ -1,0 +1,645 @@
+/// The database inside a page. It stands between the page's head and its text. What it shows is `core.Sheet`, made
+/// again when the book changes; `grid_layout` places it, `grid_draw` and `grid_board` paint it, `grid_over` holds
+/// what opens over it.
+namespace surkh
+
+pub struct Grid {
+    /// The database on screen, or 0.
+    db: u64 = 0
+    sheet: core.Sheet = core.Sheet {}
+    geo: Geo = Geo {}
+    searching: bool = false
+    term: str = ""
+    /// How far the table is moved to the left.
+    scroll_x: f32 = 0.0
+    hover: GridZone = .Out
+    press: Option<GridGrab> = .None
+    pop: Option<GridPop> = .None
+    /// What the popover belongs to, in window points.
+    at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    panel: Option<GridSide> = .None
+    edit: Option<GridEdit> = .None
+    /// The words in the popover's field.
+    typed: str = ""
+    /// The option being renamed: its name, and what is typed for it.
+    renaming: Option<(str, str)> = .None
+    /// The option whose colours are on show.
+    palette: str = ""
+    /// The property that is about to be deleted, by key.
+    doomed: str = ""
+}
+
+/// A field standing over the database name or a cell.
+pub struct GridEdit {
+    /// 0 for the database name.
+    row: u64
+    key: str
+    text: str
+}
+
+/// The button is down on something.
+@derive(Copy)
+pub struct GridGrab {
+    zone: GridZone
+    x: f32
+    y: f32
+    /// Where the pointer is now.
+    to_x: f32
+    to_y: f32
+    moved: bool = false
+    /// The width or the sideways scroll when it began.
+    from: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum GridSide { Root, Layout, Visibility, Filter, Sort, Group, Properties }
+
+@derive(Copy, Eq)
+pub enum GridPick { FilterKey, FilterOp, FilterValue, SortKey, SortDir }
+
+@derive(Eq)
+pub enum GridPop {
+    ViewMenu
+    AddView
+    RowMenu { row: u64 }
+    Column { key: str }
+    Types { key: str }
+    Totals { key: str }
+    NewProp { beside: str, after: bool }
+    Picker { row: u64, key: str }
+    Calendar { row: u64, key: str, year: u64, month: u64 }
+    Options { key: str }
+    Choose { what: GridPick, rule: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum GridStep { Stay, Down, Right, Left }
+
+@derive(Eq)
+pub enum GridAct {
+    UseView { id: u64 }
+    NewView { board: bool }
+    CopyView
+    DeleteView
+    Duplicate { row: u64 }
+    Trash { row: u64 }
+    Sort { key: str, desc: bool }
+    Filter { key: str }
+    Group { key: str }
+    Freeze { key: str }
+    Wrap { key: str }
+    Hide { key: str }
+    Plain
+    Move { key: str, target: str, after: bool }
+    CopyProperty { key: str }
+    AskDelete { key: str }
+    Delete
+    SetKind { key: str, kind: str }
+    SetTotal { key: str, func: str }
+    AddProperty { kind: str }
+    Value { value: str }
+    Create
+    Palette { old: str }
+    Recolor { old: str, color: str }
+    Shift { old: str, down: bool }
+    Drop { old: str }
+    AddOption
+    Layout { board: bool }
+    ShowAll { on: bool }
+    AddRule
+    DropRule { at: u64 }
+    Rule { what: GridPick, at: u64, value: str }
+    AddSort
+    DropSort { at: u64 }
+}
+
+@derive(Eq)
+pub enum GridMsg {
+    /// Closes what is open over the database.
+    Close
+    Down { x: f32, y: f32, menu: bool }
+    Move { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    Out
+    Sideways { dx: f32 }
+    NewRow { group: Option<str> }
+    Show { pop: GridPop, at: ui.Rect }
+    Panel { side: GridSide }
+    /// Text typed in the field over a cell, in a popover, or in the search field.
+    Typed { text: str }
+    OptionTyped { old: str, text: str }
+    ValueTyped { at: u64, text: str }
+    EditName
+    Commit { step: GridStep }
+    Cancel
+    /// The pointer came up beside the field over a cell, at this window point.
+    Away { x: f32, y: f32 }
+    Search
+    Do { act: GridAct }
+}
+
+/// Brings the sheet and its places up to date with the book. Cheap to call for a page without a database.
+pub fn State.refresh_grid(mut s: State) {
+    let id = if s.screen == .Page { s.book.current } else { 0 }
+    let was = s.grid.db
+    let term = if was == id { s.grid.term.clone() } else { "" }
+    match s.book.sheet(id, term) {
+        .Some(sheet) => {
+            if was != id { s.grid = Grid { db: id } }
+            s.grid.sheet = move sheet
+            s.grid.geo = geo_of(s.grid.sheet, s.kind)
+        }
+        .None => { s.grid = Grid {} }
+    }
+}
+
+pub fn State.on_grid(mut s: State, move msg: GridMsg, mut cmds: ui.Cmds<Msg>) {
+    if s.grid.db == 0 { return }
+    match move msg {
+        .Close => s.close_grid_pop()
+        .Down { x, y, menu } => {
+            s.settle_grid()
+            s.stop_writing()
+            s.grid_down(x, y, menu)
+        }
+        .Move { x, y } => s.grid_move(x, y)
+        .Up { x, y } => s.grid_up(x, y, mut cmds)
+        .Out => {
+            if s.grid.press is .None {
+                s.grid.hover = .Out
+                s.over = false
+            }
+        }
+        .Sideways { dx } => s.scroll_grid(s.grid.scroll_x + dx)
+        .NewRow { group } => {
+            s.settle_grid()
+            s.stop_writing()
+            if s.book.new_row(s.grid.db, group, s.wall_ms) is .Some(row) {
+                s.touch()
+                s.go(row)
+            }
+        }
+        .Show { pop, at } => {
+            s.settle_grid()
+            s.stop_writing()
+            if pop is .Choose { .. } {} else { s.grid.panel = .None }
+            s.open_pop(pop.clone(), at, mut cmds)
+        }
+        .Panel { side } => {
+            s.settle_grid()
+            s.stop_writing()
+            s.grid.pop = .None
+            s.grid.panel = .Some(side)
+            if side == .Root { s.grid.typed = s.view_name() }
+        }
+        .Typed { text } => s.grid_typed(text)
+        .OptionTyped { old, text } => { s.grid.renaming = .Some((old.clone(), text.clone())) }
+        .ValueTyped { at, text } => s.set_rule(.FilterValue, at, text)
+        .EditName => {
+            s.settle_grid()
+            s.stop_writing()
+            s.grid.pop = .None
+            s.grid.edit = .Some(GridEdit { row: 0, key: "", text: s.grid.sheet.name.clone() })
+            cmds.focus(edit_field_id())
+        }
+        .Commit { step } => {
+            if s.grid.edit is .None { s.save_rename() } else { s.commit_edit(step, mut cmds) }
+        }
+        .Cancel => { s.grid.edit = .None }
+        .Away { x, y } => {
+            s.settle_grid()
+            // Another cell takes the field over at once.
+            let (ox, oy) = s.area_origin()
+            if s.zone_at(x - ox, y - oy) is .Cell { row, col } {
+                let id = s.grid.sheet.rows[row].id
+                let key = s.grid.sheet.props[col].key.clone()
+                s.edit_cell(id, key, mut cmds)
+            }
+        }
+        .Search => {
+            s.settle_grid()
+            s.stop_writing()
+            s.grid.searching = !s.grid.searching
+            s.grid.term = ""
+            s.refresh_grid()
+            if s.grid.searching { cmds.focus(search_field_id()) }
+        }
+        .Do { act } => s.grid_act(act.clone(), mut cmds)
+    }
+}
+
+/// Puts away what is typed, in the field over a cell or in an option's name.
+fn State.settle_grid(mut s: State) {
+    if s.grid.edit is .Some(_) { s.save_edit() }
+    s.save_rename()
+}
+
+fn State.close_grid_pop(mut s: State) {
+    s.save_rename()
+    let nested = s.grid.pop is .Some(.Choose { .. })
+    if s.grid.pop is .Some(_) {
+        s.grid.pop = .None
+    } else {
+        s.grid.panel = .None
+    }
+    if !nested { s.grid.palette = "" }
+    s.grid.typed = ""
+}
+
+priv fn State.save_rename(mut s: State) {
+    let (old, text) = match s.grid.renaming { .Some((a, b)) => (a.clone(), b.clone()), .None => return }
+    s.grid.renaming = .None
+    let key = match s.grid.pop { .Some(.Options { key }) => key.clone(), _ => return }
+    if text.trim().is_empty() || text.trim() == old { return }
+    s.change_option(key, "choice", (old, text))
+}
+
+fn State.change_option(mut s: State, key: str, op: str, names: (str, str)) {
+    let (old, value) = names
+    let p = s.prop(key) ?? return
+    let status = p.kind == "status"
+    let at = if status { 0 } else { p.at }
+    // A name that another option has would merge the two.
+    if op == "choice" && value != old && p.options.any({ o => o.name == value }) {
+        s.say("An option with this name already exists.")
+        return
+    }
+    if s.book.option(s.grid.db, op, status, at, old, value) { s.touch() }
+}
+
+fn State.view_name(s: State) -> str {
+    for t in s.grid.sheet.views { if t.id == s.grid.sheet.view { return t.name.clone() } }
+    ""
+}
+
+/// The settings panel, with the name of the view now on screen.
+priv fn State.show_settings(mut s: State) {
+    s.grid.panel = .Some(.Root)
+    s.grid.typed = s.view_name()
+}
+
+fn State.prop(s: State, key: str) -> Option<core.Prop> {
+    let i = s.grid.sheet.props.find_index({ p => p.key == key }) ?? return .None
+    .Some(s.grid.sheet.props[i].clone())
+}
+
+/// The row of the sheet with this id.
+fn State.line(s: State, id: u64) -> Option<u64> { s.grid.sheet.rows.find_index({ r => r.id == id }) }
+
+/// The stored value of a cell.
+fn State.cell_value(s: State, row: u64, key: str) -> str {
+    let i = s.line(row) ?? return ""
+    let c = s.grid.sheet.props.find_index({ p => p.key == key }) ?? return ""
+    s.grid.sheet.rows[i].values[c].clone()
+}
+
+fn State.set_cell(mut s: State, row: u64, key: str, value: str) {
+    if s.book.set_value(s.grid.db, row, key, value, s.wall_ms) { s.touch() }
+}
+
+priv fn State.save_edit(mut s: State) {
+    let (row, key, text) = match s.grid.edit { .Some(e) => (e.row, e.key.clone(), e.text.clone()), .None => return }
+    s.grid.edit = .None
+    if row == 0 {
+        let name = text.trim().clone()
+        if !name.is_empty() && name != s.grid.sheet.name && s.book.apply("database", s.grid.db, core.Change { value: name, now: s.wall_ms }) { s.touch() }
+    } else if text != s.cell_value(row, key) {
+        s.set_cell(row, key, text)
+    }
+}
+
+/// Opens the editor of a cell: a field for typed kinds, a picker or a calendar for the others.
+fn State.edit_cell(mut s: State, row: u64, key: str, mut cmds: ui.Cmds<Msg>) {
+    let p = s.prop(key) ?? return
+    let value = s.cell_value(row, key)
+    s.grid.pop = .None
+    s.grid.panel = .None
+    if p.kind == "checkbox" {
+        s.set_cell(row, key, if core.is_checked(value) { "" } else { "true" })
+    } else if core.has_options(p.kind) {
+        s.reveal_cell(row, key)
+        s.open_pop(.Picker { row, key: key.clone() }, s.cell_rect(row, key), mut cmds)
+    } else if p.kind == "date" && (value.is_empty() || core.date_parts(value) is .Some(_)) {
+        s.reveal_cell(row, key)
+        let (year, month, _) = core.date_parts(value) ?? core.date_of(s.wall_ms / 86_400_000)
+        s.open_pop(.Calendar { row, key: key.clone(), year, month }, s.cell_rect(row, key), mut cmds)
+    } else if core.typed_kind(p.kind) || p.kind == "date" {
+        s.reveal_cell(row, key)
+        s.grid.edit = .Some(GridEdit { row, key: key.clone(), text: value })
+        cmds.focus(edit_field_id())
+    }
+}
+
+priv fn State.commit_edit(mut s: State, step: GridStep, mut cmds: ui.Cmds<Msg>) {
+    let (row, key) = match s.grid.edit { .Some(e) => (e.row, e.key.clone()), .None => return }
+    s.save_edit()
+    if row == 0 || step == .Stay { return }
+    let at = s.line(row) ?? return
+    let cols: Vec<str> = []
+    for c in s.grid_columns() {
+        let p = s.grid.sheet.props[c.prop]
+        if core.typed_kind(p.kind) { cols.push(p.key.clone()) }
+    }
+    let k = cols.find_index({ x => x == key }) ?? return
+    let rows = s.grid_order()
+    let r = rows.find_index({ x => x == at }) ?? return
+    let (next_r, next_k) = match step {
+        .Down => (r + 1, k)
+        .Right => if k + 1 < cols.len() { (r, k + 1) } else { (r + 1, 0u64) }
+        .Left => if k > 0 { (r, k - 1) } else if r > 0 { (r - 1, cols.len() - 1) } else { return }
+        .Stay => return
+    }
+    if next_r >= rows.len() { return }
+    s.edit_cell(s.grid.sheet.rows[rows[next_r]].id, cols[next_k].clone(), mut cmds)
+}
+
+/// Rows as they stand on screen, as indices into the sheet.
+fn State.grid_order(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for it in s.grid.geo.items { if it.row != core.NONE { out.push(it.row) } }
+    out
+}
+
+fn State.open_pop(mut s: State, move pop: GridPop, at: ui.Rect, mut cmds: ui.Cmds<Msg>) {
+    // A name field starts with the name, and may be emptied while another is typed.
+    s.grid.typed = match pop {
+        .ViewMenu => s.view_name()
+        .Column { key } => if s.prop(key) is .Some(p) { p.name.clone() } else { "" }
+        _ => ""
+    }
+    s.grid.renaming = .None
+    s.grid.palette = ""
+    // A menu that replaces another keeps its place.
+    if at.w > 0.0 { s.grid.at = at }
+    if pop is .Picker { .. } { cmds.focus(picker_field_id()) }
+    if pop is .NewProp { .. } { cmds.focus(menu_field_id()) }
+    s.grid.pop = .Some(move pop)
+}
+
+priv fn State.grid_typed(mut s: State, text: str) {
+    if s.grid.edit is .Some(e) {
+        s.grid.edit = .Some(GridEdit { row: e.row, key: e.key.clone(), text: text.clone() })
+        return
+    }
+    match s.grid.pop {
+        .Some(.ViewMenu) => {
+            s.grid.typed = text.clone()
+            if !text.trim().is_empty() {
+                s.book.rename_view(s.grid.db, text)
+                s.touch()
+            }
+        }
+        .Some(.Column { key }) => {
+            let k = key.clone()
+            let p = s.prop(k) ?? return
+            s.grid.typed = text.clone()
+            let name = text.trim().clone()
+            if name.is_empty() { return }
+            let ok = if p.kind == "title" { s.book.apply("primary", s.grid.db, core.Change { value: name, now: s.wall_ms }) }
+                else { s.book.apply("column", s.grid.db, core.Change { value: name, num: p.at, now: s.wall_ms }) }
+            if ok { s.touch() }
+        }
+        .Some(_) => { s.grid.typed = text.clone() }
+        .None => {
+            if s.grid.panel == .Some(.Root) {
+                s.grid.typed = text.clone()
+                if !text.trim().is_empty() {
+                    s.book.rename_view(s.grid.db, text)
+                    s.touch()
+                }
+                return
+            }
+            if !s.grid.searching { return }
+            s.grid.term = text.clone()
+            s.refresh_grid()
+        }
+    }
+}
+
+priv fn State.set_rules(mut s: State, rules: Vec<core.Filter>) {
+    s.book.set_filters(s.grid.db, rules)
+    s.touch()
+}
+
+priv fn State.set_sorts(mut s: State, sorts: Vec<core.SortRule>) {
+    s.book.set_sorts(s.grid.db, sorts)
+    s.touch()
+}
+
+fn State.set_rule(mut s: State, what: GridPick, at: u64, value: str) {
+    if what == .SortKey || what == .SortDir {
+        let sorts = s.grid.sheet.sorts.clone()
+        if at >= sorts.len() { return }
+        if what == .SortKey { sorts[at].key = value.clone() } else { sorts[at].desc = value == "desc" }
+        s.set_sorts(sorts)
+        return
+    }
+    let rules = s.grid.sheet.filters.clone()
+    if at >= rules.len() { return }
+    if what == .FilterKey {
+        let p = s.prop(value) ?? return
+        rules[at] = core.Filter { key: value.clone(), op: core.operators(p.kind)[0].0.clone(), value: "" }
+    } else if what == .FilterOp {
+        rules[at].op = value.clone()
+    } else {
+        rules[at].value = value.clone()
+    }
+    s.set_rules(rules)
+}
+
+priv fn State.grid_act(mut s: State, move act: GridAct, mut cmds: ui.Cmds<Msg>) {
+    let db = s.grid.db
+    let now = s.wall_ms
+    // Most of these leave no menu open.
+    let pop = s.grid.pop.clone()
+    let stays = act is .Palette { .. } || act is .Recolor { .. } || act is .Shift { .. } || act is .Drop { .. } || act is .AddOption
+        || act is .AddRule || act is .DropRule { .. } || act is .Rule { .. } || act is .AddSort || act is .DropSort { .. }
+        || act is .Layout { .. } || act is .ShowAll { .. } || (act is .Hide { .. } && s.grid.panel is .Some(_))
+    s.settle_grid()
+    if !stays { s.grid.pop = .None }
+    match move act {
+        .UseView { id } => {
+            s.book.use_view(db, id)
+            s.grid.scroll_x = 0.0
+            s.touch()
+        }
+        .NewView { board } => {
+            s.book.new_view(db, board)
+            s.grid.scroll_x = 0.0
+            s.touch()
+            s.show_settings()
+        }
+        .CopyView => {
+            s.book.copy_view(db)
+            s.touch()
+            if s.grid.panel is .Some(_) { s.show_settings() }
+        }
+        .DeleteView => {
+            s.book.remove_view(db)
+            s.touch()
+            if s.grid.panel is .Some(_) { s.show_settings() }
+        }
+        .Duplicate { row } => {
+            if s.book.apply("duplicate", row, core.Change { now }) { s.touch() }
+        }
+        .Trash { row } => {
+            if s.book.apply("trash", row, core.Change { now }) { s.touch() }
+        }
+        .Sort { key, desc } => {
+            let sorts: Vec<core.SortRule> = [core.SortRule { key: key.clone(), desc }]
+            for o in s.grid.sheet.sorts { if o.key != key { sorts.push(o.clone()) } }
+            s.set_sorts(sorts)
+        }
+        .Filter { key } => {
+            let p = s.prop(key) ?? return
+            let rules = s.grid.sheet.filters.clone()
+            rules.push(core.Filter { key: key.clone(), op: core.operators(p.kind)[0].0.clone(), value: "" })
+            s.grid.panel = .Some(.Filter)
+            s.set_rules(rules)
+        }
+        .Group { key } => {
+            // A board always has a group, so only a table can lose it.
+            let next = if s.grid.sheet.group == key && !s.grid.sheet.board { "" } else { key.clone() }
+            s.book.set_group(db, next)
+            s.touch()
+        }
+        .Freeze { key } => {
+            s.book.freeze(db, key)
+            s.grid.scroll_x = 0.0
+            s.touch()
+        }
+        .Wrap { key } => {
+            s.book.toggle_wrap(db, key)
+            s.touch()
+        }
+        .Hide { key } => {
+            s.book.toggle_hidden(db, key)
+            s.touch()
+        }
+        .Plain => {
+            s.book.toggle_plain(db)
+            s.touch()
+        }
+        .Move { key, target, after } => {
+            s.book.move_property(db, key, target, after)
+            s.touch()
+        }
+        .CopyProperty { key } => {
+            let p = s.prop(key) ?? return
+            if s.book.apply("duplicate_column", db, core.Change { num: p.at, now }) { s.touch() }
+        }
+        .AskDelete { key } => { s.grid.doomed = key.clone() }
+        .Delete => {
+            let key = s.grid.doomed.clone()
+            s.grid.doomed = ""
+            let p = s.prop(key) ?? return
+            if s.book.apply("remove_column", db, core.Change { num: p.at, now }) { s.touch() }
+        }
+        .SetKind { key, kind } => {
+            let p = s.prop(key) ?? return
+            if s.book.apply("kind", db, core.Change { value: kind.clone(), num: p.at, now }) { s.touch() }
+        }
+        .SetTotal { key, func } => {
+            s.book.set_total(db, key, func)
+            s.touch()
+        }
+        .AddProperty { kind } => {
+            let (beside, after) = match pop { .Some(.NewProp { beside, after }) => (beside.clone(), after), _ => ("", false) }
+            let typed = s.grid.typed.trim().clone()
+            let name = if typed.is_empty() { core.kind_label(kind) } else { typed }
+            let _ = s.book.add_property(db, name, kind, beside, after, now)
+            s.grid.typed = ""
+            s.touch()
+        }
+        .Value { value } => s.choose(pop, value)
+        .Create => {
+            let (row, key) = match pop { .Some(.Picker { row, key }) => (row, key.clone()), _ => return }
+            let name = s.grid.typed.trim().clone()
+            if name.is_empty() { return }
+            s.change_option(key, "choice", ("", name.clone()))
+            s.choose(.Some(.Picker { row, key }), name)
+        }
+        .Palette { old } => { s.grid.palette = if s.grid.palette == old { "" } else { old.clone() } }
+        .Recolor { old, color } => {
+            if pop is .Some(.Options { key }) { s.change_option(key, "recolor", (old, color)) }
+            s.grid.palette = ""
+        }
+        .Shift { old, down } => {
+            if pop is .Some(.Options { key }) { s.change_option(key, "reorder", (old, if down { "down" } else { "up" })) }
+        }
+        .Drop { old } => {
+            if pop is .Some(.Options { key }) { s.change_option(key, "choice", (old, "")) }
+        }
+        .AddOption => {
+            if pop is .Some(.Options { key }) {
+                let name = s.grid.typed.trim().clone()
+                if !name.is_empty() {
+                    s.change_option(key, "choice", ("", name))
+                    s.grid.typed = ""
+                }
+            }
+        }
+        .Layout { board } => {
+            s.book.set_layout(db, board)
+            s.grid.scroll_x = 0.0
+            s.touch()
+        }
+        .ShowAll { on } => {
+            let hidden: Vec<str> = []
+            if !on { for p in s.grid.sheet.props { if p.kind != "title" { hidden.push(p.key.clone()) } } }
+            s.book.set_hidden(db, hidden)
+            s.touch()
+        }
+        .AddRule => {
+            let rules = s.grid.sheet.filters.clone()
+            rules.push(core.Filter { key: "title", op: "contains", value: "" })
+            s.set_rules(rules)
+        }
+        .DropRule { at } => {
+            let rules: Vec<core.Filter> = []
+            for i in 0..s.grid.sheet.filters.len() { if i != at { rules.push(s.grid.sheet.filters[i].clone()) } }
+            s.set_rules(rules)
+        }
+        .Rule { what, at, value } => {
+            s.grid.pop = .None
+            s.set_rule(what, at, value)
+        }
+        .AddSort => {
+            let sorts = s.grid.sheet.sorts.clone()
+            let free = s.grid.sheet.props.find_index({ p => !sorts.any({ o => o.key == p.key }) }) ?? return
+            sorts.push(core.SortRule { key: s.grid.sheet.props[free].key.clone(), desc: false })
+            s.set_sorts(sorts)
+        }
+        .DropSort { at } => {
+            let sorts: Vec<core.SortRule> = []
+            for i in 0..s.grid.sheet.sorts.len() { if i != at { sorts.push(s.grid.sheet.sorts[i].clone()) } }
+            s.set_sorts(sorts)
+        }
+    }
+    let _ = cmds
+}
+
+/// An option or a date was picked for the cell the popover belongs to.
+priv fn State.choose(mut s: State, pop: Option<GridPop>, value: str) {
+    match pop {
+        .Some(.Picker { row, key }) => {
+            let p = s.prop(key) ?? return
+            if p.kind == "multi" {
+                // Several may be chosen, so the picker stays.
+                let chosen: Vec<str> = []
+                let had = false
+                for part in s.cell_value(row, key).split("\n") {
+                    if part == value { had = true } else if !part.is_empty() { chosen.push(part.clone()) }
+                }
+                if !had && !value.is_empty() { chosen.push(value.clone()) }
+                s.set_cell(row, key, if value.is_empty() { "" } else { std.text.join(chosen, "\n") })
+                s.grid.typed = ""
+                s.grid.pop = if value.is_empty() { .None } else { .Some(.Picker { row, key: key.clone() }) }
+            } else {
+                s.set_cell(row, key, value)
+            }
+        }
+        .Some(.Calendar { row, key, .. }) => s.set_cell(row, key, value)
+        _ => ()
+    }
+}

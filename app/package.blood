@@ -1,0 +1,25 @@
+Package {
+    name: "surkh"
+    version: "0.1.0"
+    entry: "surkh.main"
+    // `_NSGetExecutablePath`, to find the fonts beside the program.
+    ffi: .Some { value: Ffi { symbols: ["_NSGetExecutablePath"] } }
+
+    deps: [
+        Dep { name: "kit", allow_ffi: true },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "ui.doc", source: .Blood },
+        Dep { name: "core" },
+        Dep { name: "draw" },
+        Dep { name: "note" },
+        Dep { name: "rich" },
+        Dep { name: "theme" },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "svg", source: .Blood },
+        Dep { name: "motion", source: .Blood },
+        Dep { name: "fuzzy", source: .Blood },
+        Dep { name: "time", source: .Blood, caps: [.Fs] },
+    ]
+}

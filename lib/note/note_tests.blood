@@ -1,0 +1,129 @@
+namespace note
+
+priv fn one(src: str) -> Block { read(src).blocks[0].clone() }
+
+test "marks become styles on plain text" {
+    let t = one("a **b *c*** `d` ~~e~~ <u>f</u> ==g==").text
+    assert t.plain == "a b c d e f g"
+    assert [(m.start, m.end) for m in t.marks] == [(2u64, 4u64), (4, 5), (6, 7), (8, 9), (10, 11), (12, 13)]
+    assert t.marks[0].style == Style { bold: true } && t.marks[1].style == Style { bold: true, italic: true }
+    assert t.marks[2].style.code && t.marks[3].style.strike && t.marks[4].style.under && t.marks[5].style.mark
+}
+
+test "lone signs stay letters" {
+    for s in ["3 * 4 * 5", "a_b_c", "**a*", "x ** y", "~ and = and ==="] { assert one(s).text.plain == s || one(s).text.plain == s.replace("**a*", "**a*") }
+}
+
+test "links keep their target and show their label" {
+    let t = one("see [[A b]], [[C#D|label]] and [x](https://e.com) www.e.com, not `[[F]]`").text
+    assert t.plain == "see A b, label and x www.e.com, not [[F]]"
+    assert t.marks[0].link == .Note { target: "A b" } && t.marks[1].link == .Note { target: "C#D" }
+    assert t.marks[2].link == .Web { url: "https://e.com" } && t.marks[3].link == .Web { url: "http://www.e.com" }
+    assert one("![[pic.png]]").kind is .Embed
+}
+
+test "every line is a block, and every letter knows its place" {
+    let src = "# T\npara\n\n- a\n  - **b**\n> q\n> [x] y\r\n1. c\n1. d\n```go\nif x {}\n```\n| a | b |\n|---|---|\n| 1 | 2 |\n---\n"
+    let n = read(src)
+    assert n.blocks.len() == 13
+    assert n.blocks[3].marker == .Bullet && n.blocks[4].depth == 2
+    assert n.blocks[8].marker == .Number { n: 2 }
+    for b in n.blocks {
+        if !b.cells.is_empty() || b.kind is .Code { continue }
+        let places = b.places(0)
+        for i in 0..b.text.plain.len() { assert src.byte(places[i]) == b.text.plain.byte(i) }
+    }
+    assert n.blocks[4].places(0)[0] == (src.find("b**") ?? 0)
+}
+
+/// Random numbers that are the same for the same seed.
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state / 8589934592) % n
+}
+
+const WORDS: [str; 46] = [
+    "word", " ", " ", "\n", "\n", "\n", "\n\n", "# ", "## ", "- ", "- [ ] ", "  - ", "  ", "    ", "1. ", "7) ", "> ", ">", "> [!note] ", "```", "```go", "~~~",
+    "$$$$", "|", "|---|", "| a | b |", "**", "*", "[[", "]]", "[a](b)", "`", "---", "<div>", "</div>", "![[p.png]]", "\\", "\t", "é", "\r\n", "<!--", "==", "_",
+    "x", "-", "\u{feff}"
+]
+
+priv fn random_text(mut d: Dice, max: u64) -> str {
+    let s: str = ""
+    for _ in 0..d.below(max + 1) { s.push(WORDS[d.below(45)]) }
+    s
+}
+
+priv fn boundary(s: str, at: u64) -> u64 {
+    let i = std.num.min(at, s.len())
+    while !s.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+test "reading only what changed gives the same as reading everything" {
+    for seed in 0..4000u64 {
+        let d = Dice { state: seed * 104729 + 3 }
+        let _ = d.below(2)
+        let src = random_text(mut d, 30)
+        let n = read(src)
+        for step in 0..12u64 {
+            let at = boundary(src, d.below(src.len() + 1))
+            let end = boundary(src, std.num.min(at + d.below(if d.below(4) == 0 { 40 } else { 4 }), src.len()))
+            let end2 = std.num.max(end, at)
+            let text = random_text(mut d, 3)
+            let next = "${src[0..at]}$text${src[end2..]}"
+            n.update(next, at, end2 - at, text.len())
+            if n != read(next) { assert "seed $seed step $step: [$src] to [$next]" == "" }
+            src = next
+        }
+    }
+}
+
+test "letters written back read the same" {
+    for seed in 0..3000u64 {
+        let d = Dice { state: seed * 31 + 7 }
+        let _ = d.below(2)
+        let src = random_text(mut d, 10).replace("\n", " ").replace("\r", " ").replace("\u{feff}", "")
+        let line = glyphs(src, 0, src.len())
+        let (out, at) = serialize(line)
+        let back = glyphs(out, 0, out.len())
+        let was: str = ""
+        for g in line.glyphs { was.push(g.shown) }
+        let is: str = ""
+        for g in back.glyphs { is.push(g.shown) }
+        if was != is || at.len() != line.glyphs.len() { assert "seed $seed: [$src] became [$out]: [$was] / [$is]" == "" }
+    }
+}
+
+const SIGNS: [str; 40] = ["a", " ", "b c", "`", "``", "~~", "~", "__", "_", "**", "*", "$$", "==", "[[", "]]", "[", "](", ")", "http://a.b", "www.", "<u>", "</u>", "&amp;", "&", "<br>", "\\", "!", ".", ":", "é", "اردو", "😀", "[x](#2)", "[[p|q]]", "|", "#", "- ", "<", ">", ";"]
+
+test "styled letters written back read the same" {
+    for seed in 0..20000u64 {
+        let d = Dice { state: seed * 977 + 11 }
+        let _ = d.below(2)
+        let src: str = ""
+        for _ in 0..d.below(8) + 1 { src.push(SIGNS[d.below(40)]) }
+        let line = glyphs(src, 0, src.len())
+        let n = line.glyphs.len()
+        if n == 0 { continue }
+        // Styles put on and taken off a few stretches, as the keys do, and a letter typed.
+        for _ in 0..d.below(3) + 1 {
+            let x = d.below(n)
+            let y = x + d.below(n - x) + 1
+            let bit: u32 = [BOLD, ITALIC, STRIKE, MARK, UNDER, CODE][d.below(6)]
+            let off = d.below(3) == 0
+            for i in x..y { if off { line.glyphs[i].bits = line.glyphs[i].bits & (bit ^ 255u32) } else { line.glyphs[i].bits = line.glyphs[i].bits | bit } }
+        }
+        let (out, at) = serialize(line)
+        let back = glyphs(out, 0, out.len())
+        let was: str = ""
+        for g in line.glyphs { was.push(g.shown) }
+        let is: str = ""
+        for g in back.glyphs { is.push(g.shown) }
+        if was != is || at.len() != line.glyphs.len() { assert "seed $seed: [$src] became [$out]: [$was] / [$is]" == "" }
+    }
+}

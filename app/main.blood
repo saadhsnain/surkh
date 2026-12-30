@@ -1,0 +1,467 @@
+/// Surkh: a notebook of pages, databases and tasks in one file on this Mac.
+namespace surkh
+
+/// Save after this long without another change, and in any case after this long.
+const PAUSE_NS: u64 = 500_000_000
+const LONGEST_NS: u64 = 5_000_000_000
+/// How often the system's look is asked for again, and also when the window gets the keyboard.
+const LOOK_NS: u64 = 5_000_000_000
+/// How long a short notice stays.
+const TOAST_NS: u64 = 3_000_000_000
+
+/// Whether macOS is in dark mode. Without the setting it is light.
+priv fn system_is_dark() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/defaults")
+    std.sys.arg(mut cmd, "read")
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "AppleInterfaceStyle")
+    try { std.sys.Process.run(cmd)?.stdout.trim() == "Dark" } catch { std.sys.Nonzero { .. } => false, std.sys.IoError { .. } => false }
+}
+
+/// A system alert, for what happens before there is a window.
+priv fn tell(title: str, text: str) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    for line in ["on run argv", "display alert (item 1 of argv) message (item 2 of argv) as critical", "end run"] {
+        std.sys.arg(mut cmd, "-e")
+        std.sys.arg(mut cmd, line)
+    }
+    std.sys.arg(mut cmd, title)
+    std.sys.arg(mut cmd, text)
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { .. } => std.sys.Stdio.eprintln("surkh: the alert could not be shown")
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("surkh: the alert could not be shown")
+    }
+}
+
+/// Runs on its own thread, so that no frame waits for it. It sleeps until it is time to look again, or until it is
+/// poked: `true` ends it.
+priv fn watch_look(found: std.sync.Channel<bool>, poke: std.sync.Channel<bool>) needs { std.sys.Process } {
+    loop {
+        if found.send(system_is_dark()) is .Err(_) { return }
+        match poke.recv_timeout(LOOK_NS) {
+            .Ok(stop) => { if stop { return } }
+            .Err(why) => { if why is .Closed { return } }
+        }
+    }
+}
+
+/// Runs on its own thread: decodes one picture after another until the channel closes.
+priv fn decode_pictures(jobs: std.sync.Channel<str>, done: std.sync.Channel<Decoded>, root: str) needs { std.sys.Fs } {
+    loop {
+        let path = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if done.send(load_picture(root, path)) is .Err(_) { return }
+    }
+}
+
+/// Lays out whatever the next frame needs. True when that frame has to be drawn anew.
+priv fn ready(mut s: State, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let again = s.stale
+    s.stale = false
+    provide { Ruler.Window(sh.host_handle()), Board.Window(sh.host_handle()) } {
+        // The title and intro look first at where the cursor went.
+        s.prepare_head()
+        // Typing belongs to the page that was open when it was typed, so it goes first.
+        s.run_ops()
+        s.prepare()
+    }
+    again
+}
+
+/// Loads fonts and builds the state for a window that is open.
+priv fn start(move book: core.Book, args: Args, path: str, width: f32, height: f32, mut sh: ui.Window) -> State needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, Mac } {
+    let assets = asset_folder()
+    let (kind, missing) = load_fonts(mut sh, "$assets/fonts")
+    for name in missing { std.sys.Stdio.eprintln("surkh: font not found: $name") }
+    let s = State.new(move book, move kind, width, height)
+    s.assets = assets
+    s.pics.root = std.path.parent(path) ?? "."
+    s.wall_ms = now_ms()
+    s.rail.zone = local_offset(s.wall_ms)
+    s.forced_dark = args.dark
+    s.system_dark = system_is_dark()
+    s.apply_appearance()
+    if args.page > 0 { s.go(args.page) }
+    // Opening is not a change worth a save.
+    s.history = History {}
+    s.dirty = false
+    s
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}
+
+priv fn no_events() -> buf<ui.engine.HostEvent> { std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) }
+
+/// What the window loop keeps beside the state.
+priv struct Loop {
+    scene: ui.Scene<Msg>
+    events: buf<ui.engine.HostEvent>
+    pointer: bool = false
+    open: bool = true
+    blurred: bool = false
+    focused: bool = false
+}
+
+/// One turn: lay out, draw, show, then take in input, waiting up to `wait` milliseconds for it.
+priv fn frame(mut s: State, mut l: Loop, mut sh: ui.Window, headless: bool, wait: u64) needs { ui.WindowHost, std.sys.Clock } {
+    s.resize(l.scene.slab.v.vw, l.scene.slab.v.vh)
+    s.wall_ms = now_ms()
+    if ready(mut s, sh) { l.scene.invalidate() }
+    if s.over != l.pointer {
+        l.pointer = s.over
+        let _ = sh.set_cursor(if l.pointer { .Pointer } else { .Default })
+    }
+    let kind = l.scene.step_host_with(s, mut sh, draw)
+    if !(kind is .Idle) {
+        let _ = if headless { sh.present_offscreen(mut l.scene, kind, false) } else { sh.present(mut l.scene, kind, l.scene.wants_frame()) }
+    }
+    for i in 0..32u64 { l.events[i].kind = 0u32 }
+    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut l.events, 0, 32)
+    l.open = sh.poll_inputs_with(wait, mut into, mut l.scene, mut s, ui.OutlineText {}, draw, update)
+    l.blurred = false
+    l.focused = false
+    for i in 0..into.len() {
+        if into[i].kind == ui.engine.EV_BLUR { l.blurred = true }
+        if into[i].kind == ui.engine.EV_FOCUS { l.focused = true }
+    }
+}
+
+priv fn run_window(move book: core.Book, args: Args, path: str, width: f32, height: f32) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, Mac } {
+    let sh = ui.Window.open(width, height, "Surkh", .Dark, .Standard { min_w_pt: 560.0, min_h_pt: 360.0 })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("surkh: could not open a window")
+        return 1
+    }
+    defer sh.close()
+    let s = start(move book, args, path, width, height, mut sh)
+    let jobs: std.sync.Channel<str> = std.sync.Channel.unbounded<str>()
+    let done: std.sync.Channel<Decoded> = std.sync.Channel.unbounded<Decoded>()
+    let looks: std.sync.Channel<bool> = std.sync.Channel.unbounded<bool>()
+    let poke: std.sync.Channel<bool> = std.sync.Channel.unbounded<bool>()
+    let root = s.pics.root.clone()
+    let code: u8 = 0
+    scope {
+        let worker = fork { decode_pictures(jobs, done, root) }
+        let watcher = fork { watch_look(looks, poke) }
+        code = run_loop(mut s, mut sh, path, jobs, done, looks, poke)
+        let _ = poke.send(true)
+        jobs.close()
+        worker.join_ok()
+        watcher.join_ok()
+    }
+    jobs.release()
+    done.release()
+    looks.release()
+    poke.release()
+    code
+}
+
+/// What a failed or diverted save tells the user.
+priv fn save(mut s: State, mut book: Notebook) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    match book.save(s.book, s.wall_ms) {
+        .Done => {
+            s.head.warning = ""
+            true
+        }
+        .Aside(name) => {
+            // It is written down, so nothing waits to be saved.
+            s.dirty = false
+            s.head.warning = "The notebook changed on disk, perhaps in another Surkh. Yours is kept in $name."
+            std.sys.Stdio.eprintln("surkh: ${book.path} changed on disk; saved as $name")
+            false
+        }
+        .Failed => {
+            s.head.warning = "Could not save. Your text is still here, and Surkh keeps trying."
+            std.sys.Stdio.eprintln("surkh: could not save ${book.path}")
+            false
+        }
+    }
+}
+
+priv fn run_loop(mut s: State, mut sh: ui.Window, path: str, jobs: std.sync.Channel<str>, done: std.sync.Channel<Decoded>, looks: std.sync.Channel<bool>, poke: std.sync.Channel<bool>) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let l = Loop { scene: ui.Scene.new<Msg>(s.width, s.height), events: no_events() }
+    let book = Notebook.at(path)
+    // The change that the next save is waiting for, since when there is one, and when to write.
+    let (seen, since, due) = (0u64, 0u64, 0u64)
+    let title = ""
+    // Whether the window's own chrome is dark; it opened that way.
+    let chrome = true
+    // Closing was refused once because the notebook could not be saved.
+    let refused = false
+    // When something was last going on.
+    let active: u64 = 0
+    loop {
+        while l.open && !l.scene.quit {
+            let now = std.sys.Clock.now()
+            while looks.try_recv() is .Ok(dark) {
+                if dark == s.system_dark { continue }
+                s.system_dark = dark
+                s.apply_appearance()
+                l.scene.invalidate()
+            }
+            if l.focused { let _ = poke.send(false) }
+            if s.look.dark != chrome {
+                chrome = s.look.dark
+                let _ = sh.set_theme(if chrome { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
+            }
+            while done.try_recv() is .Ok(d) {
+                let at = d.path.clone()
+                s.pics.put(move d, mut sh)
+                s.picture_changed(at)
+                l.scene.invalidate()
+            }
+            for p in s.pics.jobs { let _ = jobs.send(p.clone()) }
+            s.pics.jobs = []
+            if !s.errands.url.is_empty() {
+                try { ui.desktop.open_url(s.errands.url)? } catch { _ => std.sys.Stdio.eprintln("surkh: could not open ${s.errands.url}") }
+                s.errands.url = ""
+            }
+            if s.errands.clip is .Some(text) {
+                let _ = sh.clipboard_write(text)
+                s.errands.clip = .None
+            }
+            if s.head.errand is .Some(_) {
+                s.run_file_errand(path)
+                l.scene.invalidate()
+            }
+            if !s.head.toast.is_empty() {
+                if s.head.toast_until == 0 { s.head.toast_until = now + TOAST_NS }
+                if now >= s.head.toast_until {
+                    s.head.toast = ""
+                    s.head.toast_until = 0
+                    l.scene.invalidate()
+                }
+            }
+            let name = if s.screen == .Page { s.book.title(s.book.current) } else { "" }
+            if name != title {
+                title = name.clone()
+                let _ = sh.set_title(if name.is_empty() { "Surkh" } else { name })
+            }
+            if s.dirty && s.changes != seen {
+                seen = s.changes
+                if since == 0 { since = now }
+                due = std.num.min(now + PAUSE_NS, since + LONGEST_NS)
+            }
+            if s.dirty && (now >= due || l.blurred) && !path.is_empty() {
+                let warned = s.head.warning.clone()
+                if save(mut s, mut book) {
+                    s.dirty = false
+                    since = 0
+                } else {
+                    since = 0
+                    due = now + LONGEST_NS
+                }
+                if s.head.warning != warned { l.scene.invalidate() }
+            }
+            if l.scene.wants_frame() { active = now }
+            // Input ends the wait at once; pictures do not, so the wait is short while something is going on.
+            let wait: u64 = if l.scene.wants_frame() { 8 } else if now < active + 2_000_000_000 || s.dirty { 50 } else { 250 }
+            frame(mut s, mut l, mut sh, false, wait)
+        }
+        // Keys that came together with the wish to close.
+        let _ = ready(mut s, sh)
+        s.flush_draft()
+        if !s.dirty || path.is_empty() || save(mut s, mut book) { return 0 }
+        // Stay open once and say why, so that nothing is lost unseen.
+        if refused { return 1 }
+        refused = true
+        s.head.warning.push(" Close again to quit.")
+        l.open = true
+        l.scene.quit = false
+        l.scene.invalidate()
+    }
+    0
+}
+
+/// Turns the loop until what was sent is taken in and drawn.
+priv fn settle(mut s: State, mut l: Loop, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    for _ in 0..4 {
+        frame(mut s, mut l, mut sh, true, 1)
+        // Pictures are decoded at once, so that a shot has them.
+        let jobs: Vec<str> = []
+        std.mem.swap(mut jobs, mut s.pics.jobs)
+        for path in jobs {
+            s.pics.put(load_picture(s.pics.root, path), mut sh)
+            s.picture_changed(path)
+            l.scene.invalidate()
+        }
+    }
+}
+
+priv fn post(mut s: State, mut l: Loop, mut sh: ui.Window, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    let _ = sh.post_event(kind, mods, a, b)
+    settle(mut s, mut l, mut sh)
+}
+
+/// Points go to the host in sixteenths.
+priv fn fixed(x: f32) -> i32 { (x * 16.0).to_i32() }
+
+/// Where and when the last button went down, so that two clicks of a script are not taken for a double click.
+@derive(Copy)
+priv struct LastClick { x: f32 = -100.0, y: f32 = -100.0, at: u64 = 0 }
+
+/// The right button, as the host packs it beside the modifiers.
+const RIGHT: u32 = 1u32 << 16u32
+
+priv fn perform(c: Command, path: str, mut s: State, mut l: Loop, mut sh: ui.Window, mut last: LastClick) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match c {
+        .Click { x, y, times } => {
+            if std.f32.abs(x - last.x) < 8.0 && std.f32.abs(y - last.y) < 8.0 {
+                while std.sys.Clock.now() < last.at + 450_000_000 { std.sys.Clock.sleep(std.time.millis(20)) }
+            }
+            post(mut s, mut l, mut sh, ui.engine.EV_MOVE, 0, fixed(x), fixed(y))
+            for _ in 0..times {
+                post(mut s, mut l, mut sh, ui.engine.EV_DOWN, 0, fixed(x), fixed(y))
+                post(mut s, mut l, mut sh, ui.engine.EV_UP, 0, fixed(x), fixed(y))
+            }
+            last = LastClick { x, y, at: std.sys.Clock.now() }
+        }
+        .RightClick { x, y } => {
+            post(mut s, mut l, mut sh, ui.engine.EV_MOVE, 0, fixed(x), fixed(y))
+            post(mut s, mut l, mut sh, ui.engine.EV_DOWN, RIGHT, fixed(x), fixed(y))
+            post(mut s, mut l, mut sh, ui.engine.EV_UP, RIGHT, fixed(x), fixed(y))
+        }
+        .Move { x, y } => post(mut s, mut l, mut sh, ui.engine.EV_MOVE, 0, fixed(x), fixed(y))
+        .Drag { x, y, to_x, to_y } => {
+            post(mut s, mut l, mut sh, ui.engine.EV_MOVE, 0, fixed(x), fixed(y))
+            post(mut s, mut l, mut sh, ui.engine.EV_DOWN, 0, fixed(x), fixed(y))
+            for i in 1..=4u64 {
+                let share = i.to_f32() / 4.0
+                post(mut s, mut l, mut sh, ui.engine.EV_MOVE, 0, fixed(x + (to_x - x) * share), fixed(y + (to_y - y) * share))
+            }
+            post(mut s, mut l, mut sh, ui.engine.EV_UP, 0, fixed(to_x), fixed(to_y))
+        }
+        .Wheel { x, y, dy } => {
+            post(mut s, mut l, mut sh, ui.engine.EV_MOVE, 0, fixed(x), fixed(y))
+            post(mut s, mut l, mut sh, ui.engine.EV_SCROLL, 0, 0, fixed(-dy))
+        }
+        .Type { text } => {
+            let i: u64 = 0
+            while i < text.len() {
+                let d = std.text.decode_char(text, i)
+                if d.len == 0 { break }
+                // Enter and the space bar arrive as keys, letters as text.
+                if d.c == 10u32 { post(mut s, mut l, mut sh, ui.engine.EV_KEY, 0, 13, 0) }
+                else if d.c == 32u32 { post(mut s, mut l, mut sh, ui.engine.EV_KEY, 0, 32, 0) }
+                else { post(mut s, mut l, mut sh, ui.engine.EV_TEXT, 0, 0, d.c.to_i32()) }
+                i += d.len
+            }
+        }
+        .Key { code, mods } => post(mut s, mut l, mut sh, ui.engine.EV_KEY, mods, code, 0)
+        .Wait { ms } => {
+            let until = std.sys.Clock.now() + ms * 1_000_000
+            while std.sys.Clock.now() < until {
+                frame(mut s, mut l, mut sh, true, 20)
+            }
+        }
+        .Shot { path: to } => {
+            l.scene.invalidate()
+            settle(mut s, mut l, mut sh)
+            if !sh.screenshot(to) {
+                std.sys.Stdio.eprintln("surkh: could not write $to")
+                return false
+            }
+        }
+        .Dump { path: to } => {
+            s.flush_draft()
+            // A dump must never land on the notebook itself.
+            let ok = to != path && try {
+                std.sys.Fs.write_atomic(to, std.bytes.of_str(s.book.dump()).view_of())?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                std.sys.Stdio.eprintln("surkh: could not write $to")
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Runs a script without a window. With a data file, the result is saved as the window would.
+priv fn run_script(move book: core.Book, args: Args, path: str, width: f32, height: f32) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, Mac } {
+    let script = args.play.clone()
+    if !args.shot.is_empty() { script.push(";shot ${args.shot}") }
+    let commands = match read_script(script) {
+        .Ok(c) => c.clone()
+        .Err(why) => {
+            std.sys.Stdio.eprintln("surkh: $why")
+            return 2
+        }
+    }
+    let sh = ui.Window.open(width, height, "Surkh", .Dark, .Headless { scale: .Scale1x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("surkh: could not draw")
+        return 1
+    }
+    defer sh.close()
+    let s = start(move book, args, path, width, height, mut sh)
+    // The clipboard of a script is its own, and the user's is left alone.
+    s.own_clipboard = .Some("")
+    let notebook = Notebook.at(path)
+    let l = Loop { scene: ui.Scene.new<Msg>(width, height), events: no_events() }
+    l.scene.prefer(.Instant)
+    settle(mut s, mut l, mut sh)
+    let last = LastClick {}
+    let code: u8 = 0
+    for c in commands {
+        if !perform(c, path, mut s, mut l, mut sh, mut last) {
+            code = 1
+            break
+        }
+        if !s.errands.url.is_empty() {
+            std.sys.Stdio.eprintln("surkh: would open ${s.errands.url}")
+            s.errands.url = ""
+        }
+        s.errands.clip = .None
+        // A script has no panels: `SURKH_PICK` names the file that one would have chosen.
+        if s.head.errand is .Some(errand) {
+            if std.sys.Env.var_non_empty("SURKH_PICK") is .Some(pick) {
+                match errand {
+                    .Import => ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([pick.clone()]))
+                    .ExportPage | .ExportWorkspace => ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(pick.clone()))
+                    .Replace => {}
+                }
+            }
+            s.run_file_errand(path)
+            l.scene.invalidate()
+            settle(mut s, mut l, mut sh)
+        }
+    }
+    s.flush_draft()
+    if s.dirty && !path.is_empty() && !save(mut s, mut notebook) { return 1 }
+    code
+}
+
+/// Exit codes: 0 done, 1 could not read, draw or save, 2 bad options.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = match read_args(std.os.args()) {
+            .Ok(a) => a.clone()
+            .Err(why) => {
+                std.sys.Stdio.eprintln("surkh: $why")
+                return 2
+            }
+        }
+        let (book, path) = match open_book(args.sample, args.file) {
+            .Ok((b, p)) => (b.clone(), p.clone())
+            .Err(why) => {
+                std.sys.Stdio.eprintln("surkh: $why")
+                // Started from the Finder there is no terminal to read, so say it on screen.
+                if args.play.is_empty() && args.shot.is_empty() { tell("Surkh could not open your notebook", "$why\n\nDated copies from earlier days are beside it, ending in .backup.") }
+                return 1
+            }
+        }
+        let width: f32 = if args.w > 0.0 { args.w } else { 1180.0 }
+        let height: f32 = if args.h > 0.0 { args.h } else { 780.0 }
+        provide { ui.WindowHost, Mac } {
+            if !args.play.is_empty() || !args.shot.is_empty() {
+                provide { ui.desktop.Host.Memory } { run_script(move book, args, path, width, height) }
+            } else {
+                provide { ui.desktop.Host.Live } { run_window(move book, args, path, width, height) }
+            }
+        }
+    }
+}

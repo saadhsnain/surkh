@@ -1,0 +1,246 @@
+/// Bold and its kin, and links, as bytes of one line: what is on, and what a button does.
+namespace surkh
+
+/// A stretch with signs around it: the signs are `from..inner` and `end..to`.
+@derive(Copy, Eq, Show)
+pub struct FmtSpan { mark: Fmt, from: u64, inner: u64, end: u64, to: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Fmt { Bold, Italic, Underline, Strike, Code, Highlight, Link }
+
+pub fn open_sign(m: Fmt) -> str { match m { .Bold => "**", .Italic => "*", .Underline => "<u>", .Strike => "~~", .Code => "`", .Highlight => "==", .Link => "[" } }
+pub fn close_sign(m: Fmt) -> str { match m { .Underline => "</u>", .Link => "](", _ => open_sign(m) } }
+
+priv fn starts(line: str, at: u64, what: str) -> bool {
+    if at + what.len() > line.len() { return false }
+    for i in 0..what.len() { if line.byte(at + i) != what.byte(i) { return false } }
+    true
+}
+
+priv fn spaced(line: str, at: u64) -> bool { at >= line.len() || line.byte(at) == ' ' || line.byte(at) == '\t' }
+
+/// Every formatted stretch and link of a line.
+pub fn spans_of(line: str) -> Vec<FmtSpan> {
+    let out: Vec<FmtSpan> = []
+    // Signs that are open: what, where they start, where their words start.
+    let open: Vec<(Fmt, u64, u64)> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let c = line.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let j = i + 1
+            while j < n && line.byte(j) != '`' { j += 1 }
+            if j < n { out.push(FmtSpan { mark: .Code, from: i, inner: i + 1, end: j, to: j + 1 }) }
+            i = if j < n { j + 1 } else { i + 1 }
+            continue
+        }
+        if c == '[' {
+            open.push((.Link, i, i + 1))
+            i += 1
+            continue
+        }
+        if c == ']' && starts(line, i, "](") {
+            let j = i + 2
+            let deep: u64 = 0
+            while j < n && !(line.byte(j) == ')' && deep == 0) {
+                if line.byte(j) == '(' { deep += 1 } else if line.byte(j) == ')' { deep -= 1 }
+                j += 1
+            }
+            if j < n && open.find_index({ o => o.0 == .Link }) is .Some(k) {
+                out.push(FmtSpan { mark: .Link, from: open[k].1, inner: open[k].2, end: i, to: j + 1 })
+                open.truncate(k)
+                i = j + 1
+                continue
+            }
+        }
+        let mark: Option<(Fmt, u64, bool, bool)> = if starts(line, i, "<u>") { .Some((.Underline, 3, true, false)) }
+            else if starts(line, i, "</u>") { .Some((.Underline, 4, false, true)) }
+            else {
+                let found: Option<Fmt> = .None
+                if starts(line, i, "~~") { found = .Some(.Strike) }
+                else if starts(line, i, "==") { found = .Some(.Highlight) }
+                else if c == '*' {
+                    // Of `***`, the sign that was opened last closes first.
+                    let last: Option<Fmt> = if open.is_empty() { .None } else { .Some(open[open.len() - 1].0) }
+                    found = .Some(if last == .Some(.Italic) && !(starts(line, i, "**") && !starts(line, i, "***")) { .Italic } else if starts(line, i, "**") { .Bold } else { .Italic })
+                }
+                match found {
+                    .Some(m) => {
+                        let size = open_sign(m).len()
+                        .Some((m, size, !spaced(line, i + size), i > 0 && !spaced(line, i - 1)))
+                    }
+                    .None => .None
+                }
+            }
+        if mark is .Some(found) {
+            let (m, size, can_open, can_close) = found
+            let at: Option<u64> = .None
+            for k in 0..open.len() { if open[k].0 == m && open[k].2 < i { at = .Some(k) } }
+            if can_close && at is .Some(k) {
+                out.push(FmtSpan { mark: m, from: open[k].1, inner: open[k].2, end: i, to: i + size })
+                open.truncate(k)
+            } else if can_open { open.push((m, i, i + size)) }
+            i += size
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// Moves a choice's ends off the signs, to its words.
+priv fn words_within(spans: Vec<FmtSpan>, from: u64, to: u64) -> (u64, u64) {
+    let (a, b) = (from, to)
+    for _ in 0..8 {
+        for s in spans {
+            if a >= s.from && a < s.inner { a = s.inner }
+            if a >= s.end && a < s.to { a = s.to }
+            if b > s.from && b <= s.inner { b = s.from }
+            if b > s.end && b <= s.to { b = s.end }
+        }
+    }
+    (a, std.num.max(a, b))
+}
+
+/// Whether all the words from `from` to `to` of a line have `mark`.
+pub fn is_on(line: str, from: u64, to: u64, mark: Fmt) -> bool {
+    let spans = spans_of(line)
+    let (a, b) = words_within(spans, from, to)
+    a < b && spans.any() { s => s.mark == mark && s.inner <= a && b <= s.end }
+}
+
+/// `x` with the signs of `mark` around its words; the spaces at its ends stay outside.
+priv fn around_words(x: str, mark: Fmt) -> str {
+    let a: u64 = 0
+    while a < x.len() && x.byte(a) == ' ' { a += 1 }
+    let b = x.len()
+    while b > a && x.byte(b - 1) == ' ' { b -= 1 }
+    if a == b { return x.clone() }
+    "${x[0..a]}${open_sign(mark)}${x[a..b]}${close_sign(mark)}${x[b..]}"
+}
+
+priv struct FmtDone { line: str, from: u64, to: u64 }
+
+/// Takes `mark` from the words `from..to`; what is left of the stretch keeps it.
+priv fn take_off(line: str, from: u64, to: u64, mark: Fmt) -> FmtDone {
+    let spans = spans_of(line)
+    let (a, b) = words_within(spans, from, to)
+    let k = spans.find_index() { s => s.mark == mark && s.inner <= a && b <= s.end } ?? return FmtDone { line: line.clone(), from, to }
+    let s = spans[k]
+    let head = "${line[0..s.from]}${around_words(line[s.inner..a].clone(), mark)}"
+    let mid = line[a..b].clone()
+    let out = "$head$mid${around_words(line[b..s.end].clone(), mark)}${line[s.to..]}"
+    FmtDone { line: out, from: head.len(), to: head.len() + mid.len() }
+}
+
+/// Gives the words `from..to` the signs of `mark`, joining what had it already.
+priv fn put_on(line: str, from: u64, to: u64, mark: Fmt) -> FmtDone {
+    let (a, b) = (from, to)
+    while a < b && line.byte(a) == ' ' { a += 1 }
+    while b > a && line.byte(b - 1) == ' ' { b -= 1 }
+    if a >= b { return FmtDone { line: line.clone(), from, to } }
+    // A stretch that is only partly chosen is taken whole, or the signs would cross.
+    for _ in 0..4 {
+        for s in spans_of(line) {
+            let meets = a < s.to && b > s.from
+            let inside = a >= s.inner && b <= s.end && s.mark != .Code
+            if meets && !inside {
+                a = std.num.min(a, s.from)
+                b = std.num.max(b, s.to)
+            }
+        }
+    }
+    // Signs of the same kind inside go.
+    let inner = line[a..b].clone()
+    for _ in 0..16 {
+        let spans = spans_of(inner)
+        let k = spans.find_index() { s => s.mark == mark } ?? break
+        let s = spans[k]
+        inner = "${inner[0..s.from]}${inner[s.inner..s.end]}${inner[s.to..]}"
+    }
+    let out = "${line[0..a]}${open_sign(mark)}$inner${close_sign(mark)}${line[b..]}"
+    let at = a + open_sign(mark).len()
+    FmtDone { line: out, from: at, to: at + inner.len() }
+}
+
+/// What a change to the chosen text gives: the whole text and what is chosen in it.
+pub struct FmtText { text: str, from: u64, to: u64 }
+
+/// The parts of the lines that the choice `low..high` covers: line, and bytes in it.
+pub fn chosen_parts(l: Lines, low: u64, high: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let at: u64 = 0
+    for i in 0..l.rows.len() {
+        let line = l.rows[i].clone()
+        let end = at + line.len()
+        if end > low && at < high {
+            // The signs that make the block stay outside.
+            let words = line.len() - bare_words(line).len()
+            let q: u64 = 0
+            while q < line.len() && (line.byte(q) == '>' || line.byte(q) == ' ') { q += 1 }
+            let start = std.num.max(if line.starts_with(">") { q } else { words }, if low > at { low - at } else { 0 })
+            let stop = std.num.min(line.len(), high - at)
+            if start < stop && !line[start..stop].trim_view().is_empty() { out.push((i, start, stop)) }
+        }
+        at = end + l.eol.len()
+    }
+    out
+}
+
+/// Turns `mark` on for the chosen text, or off when all of it has it.
+pub fn toggle_mark(text: str, low: u64, high: u64, mark: Fmt) -> FmtText {
+    let l = Lines.of(text)
+    let parts = chosen_parts(l, low, high)
+    if parts.is_empty() { return FmtText { text: text.clone(), from: low, to: high } }
+    let on = true
+    for p in parts { if !is_on(l.rows[p.0], p.1, p.2, mark) { on = false } }
+    let first: u64 = 0
+    let last: (u64, u64) = (0, 0)
+    for k in 0..parts.len() {
+        let (i, a, b) = parts[k]
+        let done = if on { take_off(l.rows[i], a, b, mark) } else { put_on(l.rows[i], a, b, mark) }
+        l.rows[i] = done.line.clone()
+        if k == 0 { first = done.from }
+        last = (i, done.to)
+    }
+    FmtText { text: l.text(), from: l.start(parts[0].0) + first, to: l.start(last.0) + last.1 }
+}
+
+/// A link that inside the choice: where its sign starts and ends in the text, its words and its address.
+pub struct LinkHit { from: u64, to: u64, label: str, url: str }
+
+pub fn link_at(text: str, low: u64, high: u64) -> Option<LinkHit> {
+    let l = Lines.of(text)
+    let i = l.line_of(low)
+    let base = l.start(i)
+    let line = l.rows[i].clone()
+    for s in spans_of(line) {
+        if s.mark == .Link && base + s.from <= low && high <= base + s.to {
+            return .Some(LinkHit { from: base + s.from, to: base + s.to, label: line[s.inner..s.end].clone(), url: line[s.end + 2..s.to - 1].clone() })
+        }
+    }
+    .None
+}
+
+/// Whether text is an address that a link can lead to.
+pub fn is_url(t: str) -> bool {
+    (t.starts_with("http://") || t.starts_with("https://") || t.starts_with("mailto:")) && !t.contains(" ") && !t.contains("\n") && t.len() > 7
+}
+
+/// What was typed into the link field, as an address; nothing when it is not one.
+pub fn as_address(typed: str) -> Option<str> {
+    let t = typed.trim()
+    if t.is_empty() || t.contains(" ") { return .None }
+    if is_url(t) || t.starts_with("#") { return .Some(t.clone()) }
+    if t.contains("@") && t.contains(".") && !t.contains("/") { return .Some("mailto:$t") }
+    if t.len() > 3 && t.contains(".") && !t.starts_with(".") && !t.ends_with(".") { return .Some("https://$t") }
+    .None
+}
+
+/// Words that can stand between a link's brackets.
+pub fn link_words(t: str) -> str { t.replace("[", "").replace("]", "").replace("\n", " ") }

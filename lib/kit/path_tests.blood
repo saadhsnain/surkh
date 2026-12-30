@@ -1,0 +1,91 @@
+namespace kit
+
+priv struct Line { points: Vec<(bool, f32, f32)> = [] }
+
+priv fn read(shapes: str) -> Vec<(bool, f32, f32)> {
+    let out = Line {}
+    walk(shapes, 1.0) { starts, x, y => out.points.push((starts, x, y)) }
+    out.points.clone()
+}
+
+priv fn near(p: (bool, f32, f32), x: f32, y: f32) -> bool { (p.1 - x).abs() < 0.001 && (p.2 - y).abs() < 0.001 }
+
+priv fn starts(points: Vec<(bool, f32, f32)>) -> u64 {
+    let n: u64 = 0
+    for p in points { if p.0 { n += 1 } }
+    n
+}
+
+test "straight commands, absolute and relative, with implied repeats" {
+    let p = read("M1 2 4 2h3v-1H0V0l1 1 1 1Z")
+    let want: [(f32, f32); 9] = [(1.0, 2.0), (4.0, 2.0), (7.0, 2.0), (7.0, 1.0), (0.0, 1.0), (0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (1.0, 2.0)]
+    assert p.len() == 9
+    for i in 0..9 { assert near(p[i], want[i].0, want[i].1) }
+    assert p[0].0 && starts(p) == 1
+}
+
+test "numbers run together, and a small m after a line moves from the pen" {
+    let p = read("m.5.5-1-1.25.25.75m1 1h1")
+    assert near(p[0], 0.5, 0.5)
+    assert near(p[1], -0.5, -0.75)
+    assert near(p[2], -0.25, 0.0)
+    assert p[3].0 && near(p[3], 0.75, 1.0)
+    assert near(p[4], 1.75, 1.0)
+}
+
+test "curves end where they say and stay inside their control points" {
+    for d in ["M0 0C0 10 10 10 10 0", "M0 0c0 10 10 10 10 0", "M0 0Q5 15 10 0", "M0 0S10 10 10 0"] {
+        let p = read(d)
+        assert p.len() > 4 && near(p[p.len() - 1], 10.0, 0.0)
+        for q in p { assert q.1 >= 0.0 && q.1 <= 10.0 && q.2 >= 0.0 && q.2 <= 10.0 }
+    }
+}
+
+test "a smooth curve mirrors the last control point" {
+    let p = read("M0 0C0 5 5 5 5 0S10-5 10 0")
+    let low: f32 = 0.0
+    for q in p { low = std.num.min(low, q.2) }
+    assert low < -3.0 && near(p[p.len() - 1], 10.0, 0.0)
+}
+
+test "an arc keeps its radius and its direction" {
+    // A quarter turn from the right of a circle at (10, 10) to its bottom, then the long way round.
+    for (d, low, high) in [("M15 10A5 5 0 0 1 10 15", 10.0f32, 15.0f32), ("M15 10a5 5 0 1010 15", 0.0f32, 30.0f32)] {
+        let p = read(d)
+        for q in p { assert q.1 >= low - 0.01 && q.1 <= high + 0.01 }
+    }
+    let p = read("M15 10A5 5 0 0 1 10 15")
+    for q in p {
+        let r = std.f32.sqrt((q.1 - 10.0) * (q.1 - 10.0) + (q.2 - 10.0) * (q.2 - 10.0))
+        assert (r - 5.0).abs() < 0.01
+    }
+    assert near(p[p.len() - 1], 10.0, 15.0)
+}
+
+test "an arc with radii too small grows to reach its end, and flags need no spaces" {
+    let p = read("M0 0a1 1 0 0110 0")
+    let top: f32 = 0.0
+    for q in p { top = std.num.min(top, q.2) }
+    assert near(p[p.len() - 1], 10.0, 0.0) && (top + 5.0).abs() < 0.05
+}
+
+test "circle, rect, line and polyline" {
+    let c = read("circle 12 12 10")
+    for q in c { assert (std.f32.sqrt((q.1 - 12.0) * (q.1 - 12.0) + (q.2 - 12.0) * (q.2 - 12.0)) - 10.0).abs() < 0.01 }
+    assert c.len() > 16
+    let square = read("rect 3 3 18 18 0")
+    assert square.len() == 5 && near(square[4], 3.0, 3.0)
+    let round = read("rect 3 3 18 18 2")
+    for q in round { assert q.1 >= 2.99 && q.1 <= 21.01 && q.2 >= 2.99 && q.2 <= 21.01 }
+    assert near(round[0], 5.0, 3.0) && near(round[round.len() - 1], 5.0, 3.0)
+    let two = read("line 1 2 3 4;polyline 17 8 12 3 7 8")
+    assert two.len() == 5 && starts(two) == 2 && near(two[4], 7.0, 8.0)
+}
+
+test "every icon draws something inside its grid" {
+    for icon in ICONS {
+        let p = read(icon_shapes(icon))
+        assert p.len() > 1 && p[0].0
+        for q in p { assert q.1 >= 0.0 && q.1 <= 24.0 && q.2 >= 0.0 && q.2 <= 24.0 }
+    }
+}

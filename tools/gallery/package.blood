@@ -1,0 +1,8 @@
+/// Draws every icon and control, light and dark, to pictures off screen.
+Package {
+    name: "gallery"
+    version: "0.1.0"
+    entry: "gallery.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "kit" }]
+}

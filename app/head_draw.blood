@@ -1,0 +1,416 @@
+/// Draws the bar above the page and the head over its text. Cover, title and the rest scroll with the text.
+namespace surkh
+
+const COVER: f32 = 190.0
+/// The icon's box, and how far it reaches into the cover.
+const ICON_W: f32 = 76.0
+const ICON_H: f32 = 78.0
+const OVERLAP: f32 = 41.0
+const ICON_SIZE: f32 = 62.0
+const PROP_ROW: f32 = 34.0
+const BELOW: f32 = 8.0
+/// The room the window's traffic lights take, when the sidebar does not stand under them.
+const LIGHTS: f32 = 80.0
+
+/// Where each part of the head begins, from its top.
+@derive(Copy)
+pub struct HeadAt {
+    cover_h: f32
+    icon_y: f32
+    title_y: f32
+    title_h: f32
+    intro_y: f32
+    intro_h: f32
+    props_y: f32
+    total: f32
+}
+
+pub fn head_at(s: State) -> HeadAt {
+    let h = s.head
+    let cover_h: f32 = if h.cover.is_empty() { 0.0 } else { COVER }
+    let covered = cover_h > 0.0
+    let has_icon = !h.icon.is_empty()
+    let icon_y = if covered { COVER - OVERLAP } else { 45.0 }
+    let title_y = if has_icon { icon_y + ICON_H + 10.0 } else if covered { COVER + 40.0 } else { 72.0 }
+    let lines = if h.title_lines.get_view(0) is .Some(p) { std.num.max(p.lines, 1) } else { 1u64 }
+    let title_h = lines.to_f32() * s.look.text.title.line
+    let shown = !h.intro.is_empty() || h.focus == .Some(.Intro)
+    let intro_lines = if h.intro_lines.get_view(0) is .Some(p) { std.num.max(p.lines, 1) } else { 1u64 }
+    let intro_h = if shown { intro_lines.to_f32() * s.look.text.body.line } else { 0.0 }
+    let intro_y = title_y + title_h + 10.0
+    let after = if shown { intro_y + intro_h } else { title_y + title_h }
+    let props_y = after + 16.0
+    // A row has one line more, for "Add a property".
+    let total = if !h.row { after + BELOW } else { props_y + (h.props.len() + 1).to_f32() * PROP_ROW + 24.0 + BELOW }
+    HeadAt { cover_h, icon_y, title_y, title_h, intro_y, intro_h, props_y, total }
+}
+
+/// The height that `draw_head` takes above the text.
+pub fn head_height(s: State) -> f32 { head_at(s).total }
+
+/// Where the top of the head is in the window.
+pub fn State.head_top(s: State) -> f32 { s.look.space.bar - ui.engine.points(s.pane.reader.list.offset()) }
+
+pub fn icon_rect(left: f32, at: HeadAt) -> ui.Rect { ui.Rect { x: left - 5.0, y: at.icon_y, w: ICON_W, h: ICON_H } }
+
+pub fn cover_button(width: f32) -> ui.Rect { ui.Rect { x: width - 130.0, y: COVER - 40.0, w: 106.0, h: 28.0 } }
+
+/// The names of a row's properties and the values beside them.
+pub fn prop_rects(s: State, i: u64) -> (ui.Rect, ui.Rect) {
+    let (left, width) = s.column()
+    let y = head_at(s).props_y + i.to_f32() * PROP_ROW
+    let names = std.num.min(std.num.max(width * 0.3, 110.0), 190.0)
+    (ui.Rect { x: left, y, w: names, h: PROP_ROW }, ui.Rect { x: left + names, y: y + 2.0, w: std.num.max(width - names, 40.0), h: PROP_ROW - 4.0 })
+}
+
+pub fn add_property_rect(s: State, at: HeadAt) -> ui.Rect {
+    let (left, _) = s.column()
+    ui.Rect { x: left - 7.0, y: at.props_y + s.head.props.len().to_f32() * PROP_ROW + 3.0, w: 140.0, h: PROP_ROW - 6.0 }
+}
+
+/// Puts a box at `at` of the open stack. `body` paints it first and adds what is clicked after that.
+pub fn spot(mut v: ui.View<Msg>, key: str, at: ui.Rect, style: ui.StyleId, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, around(at)) { mut v =>
+        v.stack("on", within(at, style)) { mut v => body(mut v) }
+    }
+}
+
+priv fn words(mut v: ui.View<Msg>, text: str, at: ui.Rect, size: f32, color: ui.Color, face: rich.Face, align: ui.TextAlign) {
+    kit.label(mut v, text, at.x, at.y, at.w, at.h, size, color, slot(face), align)
+}
+
+priv fn hover_style(s: State, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { radius: s.look.space.corner, hover_bg: .Some(hover_tint(s.look)) })
+}
+
+/// A quiet word button with an icon, as the ones that show over the title.
+priv fn quiet(s: State, mut v: ui.View<Msg>, key: str, icon: kit.Icon, text: str, at: ui.Rect, move msg: Msg) {
+    let ink = rgb(s.look.color.muted)
+    let style = v.style(ui.Style { radius: s.look.space.row_corner, hover_bg: .Some(hover_tint(s.look)) })
+    spot(mut v, key, at, style) { mut v =>
+        // Before anything is drawn inside, so that the whole button takes the click.
+        v.on_click(msg.clone())
+        words(mut v, text, ui.Rect { x: 27.0, y: 0.0, w: at.w - 28.0, h: at.h }, 13.0, ink, .Body, .Left)
+        kit.icon(mut v, icon, 7.0, (at.h - 14.0) / 2.0, 14.0, ink, kit.STROKE)
+    }
+}
+
+priv fn draw_cover(s: State, mut v: ui.View<Msg>, main: f32) {
+    let c = s.look.color
+    let at = ui.Rect { x: 0.0, y: 0.0, w: main, h: COVER }
+    let ground: u32 = if s.head.cover == "hunza" { if c.paper == 0xffffff { 0xc8a69a } else { 0x8a7272 } } else if s.look.dark { 0x963442 } else { 0xdf3439 }
+    let style = v.style(ui.Style { bg: .Some(rgb(ground)), clip_children: true })
+    spot(mut v, "cover", at, style) { mut v =>
+        if s.head.cover == "hunza" && s.pics.items.get_view(s.cover_path()) is .Some(.Ready { id, w, h }) {
+            // Cover the box without squeezing: draw at half size and scale by two about the point that keeps the
+            // same part in view as the style sheet's 50% 49%.
+            let by = std.num.max(main / w, COVER / h)
+            let (wide, high) = (w * by, h * by)
+            let (ox, oy) = ((wide - main) * 0.5, (high - COVER) * 0.49)
+            let scaled = v.style(ui.Style { scale: 2.0, anchor_x: 2.0 * ox / wide, anchor_y: 2.0 * oy / high })
+            v.image_styled("picture", ui.Size { w: wide / 2.0, h: high / 2.0 }, id, scaled)
+        }
+        // The dark look darkens the picture.
+        let veil = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, if s.look.dark && s.head.cover == "hunza" { 0.27 } else { 0.0 })) })
+        v.stack("veil", ui.Box { h: .Fixed(COVER), style: veil }) { mut v =>
+            v.on_click(.Head { msg: .Open { popup: .Cover } })
+        }
+        let b = cover_button(main)
+        let button = v.style(ui.Style { radius: s.look.space.corner, bg: .Some(rgb(c.surface)), inherit_hover: true, opacity: 0.0, hover_opacity: .Some(1.0) })
+        spot(mut v, "change", b, button) { mut v =>
+            v.on_click(.Head { msg: .Open { popup: .Cover } })
+            words(mut v, "Change cover", ui.Rect { x: 0.0, y: 0.0, w: b.w, h: b.h }, 12.0, rgb(c.soft), .Body, .Center)
+        }
+    }
+}
+
+/// The title or the intro: its words, the cursor and the chosen text, and what the pointer does there.
+priv fn draw_text(s: State, mut v: ui.View<Msg>, part: Part, at: ui.Rect) {
+    let c = s.look.color
+    let h = s.head
+    let title = part == .Title
+    let size = if title { s.look.text.title } else { s.look.text.body }
+    let setting = if title { title_setting(s.look) } else { intro_setting(s.look) }
+    let focused = h.focus == .Some(part)
+    let held = h.held
+    spot(mut v, if title { "title" } else { "intro" }, at, ui.StyleId.none()) { mut v =>
+        if focused {
+            for r in h.glow { let _ = v.paint_rect(ui.PaintRect { at: r, fill: rgb(c.selection) }) }
+        }
+        let text = if focused && h.draft.len() == 1 { h.draft[0].doc.to_str() } else if title { h.title.clone() } else { h.intro.clone() }
+        // The lines point into the text that they were laid out from, which a click may just have replaced.
+        let laid = if title { h.laid_title.clone() } else { h.laid_intro.clone() }
+        let ink: u32 = if title { c.headline } else { c.subtle }
+        if text.is_empty() {
+            let face: rich.Face = if title { .Bold } else { .Body }
+            let _ = v.paint_text(if title { "Untitled" } else { "Add a description…" }, mark_at(0.0, at.w, size, rgb(c.muted).with_alpha(0.55), face))
+        } else {
+            let lines = if title { h.title_lines.get_view(0) } else { h.intro_lines.get_view(0) }
+            if lines is .Some(p) {
+                paint_runs(p, note.Text { plain: laid }, Pen { x: 0.0, y: 0.0, top: 0.0, bottom: at.h, ink }, setting, s.kind, s.look, mut v)
+            }
+        }
+        if focused && h.caret is .Some(r) { let _ = v.paint_rect(ui.PaintRect { at: r, fill: rgb(c.button) }) }
+        v.stack("hit", ui.Box { h: .Fill }) { mut _v => }
+        // This belongs to the box that was just closed.
+        v.on_input() { move e => match e.kind {
+            .Down { button: .Left, clicks } => .Send(.Head { msg: .Press { part, x: e.x, y: e.y, clicks, extend: e.mods.shift } })
+            .Move => if held { .Send(.Head { msg: .Drag { x: e.x, y: e.y } }) } else { .Pass }
+            .Up { .. } | .Cancel => if held { .Send(.Head { msg: .Release }) } else { .Pass }
+            _ => head_input(s, e) ?? .Pass
+        } }
+    }
+}
+
+priv fn draw_value(s: State, mut v: ui.View<Msg>, i: u64, p: Prop, at: ui.Rect) {
+    let look = s.look
+    let c = look.color
+    let k = kit_look(look)
+    if p.kind == "checkbox" {
+        kit.checkbox(mut v, "tick", ticked(p.value), p.name, k, .Head { msg: .Tick { at: i } })
+        return
+    }
+    let fixed = p.kind == "created" || p.kind == "edited"
+    let choosing = p.kind == "select" || p.kind == "multi" || p.kind == "status"
+    let empty = p.value.is_empty()
+    let x: f32 = 8.0
+    if empty { words(mut v, "Empty", ui.Rect { x, y: 0.0, w: at.w - x, h: at.h }, 13.0, rgb(c.muted).with_alpha(0.7), .Body, .Left) }
+    else if choosing {
+        for (name, color) in p.chips {
+            if x > at.w - 40.0 { break }
+            x += if p.kind == "status" { kit.pill(mut v, x, (at.h - kit.PILL) / 2.0, name, color, k) } else { kit.tag(mut v, x, (at.h - kit.PILL) / 2.0, name, color, k) } + 6.0
+        }
+    } else {
+        let link = p.kind == "url" || p.kind == "email"
+        let shown = if p.kind == "date" { date_words(p.value) } else { p.value.clone() }
+        words(mut v, shown, ui.Rect { x, y: 0.0, w: at.w - x - 34.0, h: at.h }, 14.0, rgb(if fixed { c.muted } else if link { c.active } else { c.ink }), .Body, .Left)
+    }
+    if !fixed {
+        v.stack("edit", ui.Box { h: .Fixed(at.h) }) { mut v => v.on_click(.Head { msg: .Open { popup: .Value { at: i } } }) }
+    }
+    let url = match p.kind {
+        "url" if std.text.lower(p.value).starts_with("http") => p.value.clone()
+        "email" if p.value.contains("@") => "mailto:${p.value}"
+        _ => ""
+    }
+    if !url.is_empty() {
+        let b = ui.Rect { x: at.w - 30.0, y: (at.h - 24.0) / 2.0, w: 24.0, h: 24.0 }
+        spot(mut v, "go", b, hover_style(s, mut v)) { mut v =>
+            v.on_click(.Head { msg: .Visit { url: url.clone() } })
+            kit.icon(mut v, .ArrowUpRight, 5.0, 5.0, 14.0, rgb(c.muted), kit.STROKE)
+        }
+    }
+}
+
+/// A date written as `2026-04-03` reads as `3 Apr 2026`; anything else stays as it is.
+priv fn date_words(value: str) -> str {
+    let parts = value.split("-")
+    if parts.len() != 3 || value.len() != 10 { return value.clone() }
+    let month = try { std.num.parse_u64(parts[1].clone())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    let day = try { std.num.parse_u64(parts[2].clone())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if month < 1 || month > 12 || day < 1 { return value.clone() }
+    "$day ${MONTHS[month - 1]} ${parts[0]}"
+}
+
+fn kind_icon(kind: str) -> kit.Icon {
+    match kind {
+        "number" => .Hash, "select" => .CircleChevronDown, "multi" => .List, "date" => .CalendarDays
+        "checkbox" => .SquareCheck, "url" => .Link, "email" => .AtSign, "phone" => .Phone
+        "created" => .Clock, "edited" => .History, "status" => .CircleDashed, _ => .AlignLeft
+    }
+}
+
+priv fn draw_props(s: State, mut v: ui.View<Msg>, at: HeadAt) {
+    let c = s.look.color
+    let (left, width) = s.column()
+    for i in 0..s.head.props.len() {
+        let p = s.head.props.get_view(i) ?? break
+        let (name, value) = prop_rects(s, i)
+        spot(mut v, "n${p.key}", name, ui.StyleId.none()) { mut v =>
+            words(mut v, p.name, ui.Rect { x: 22.0, y: 0.0, w: name.w - 28.0, h: name.h }, 14.0, rgb(c.muted), .Body, .Left)
+            kit.icon(mut v, kind_icon(p.kind), 0.0, (name.h - 15.0) / 2.0, 15.0, rgb(c.muted), kit.STROKE)
+        }
+        let style = if p.kind == "checkbox" || p.kind == "created" || p.kind == "edited" { ui.StyleId.none() } else { hover_style(s, mut v) }
+        if p.kind == "checkbox" {
+            let box = ui.Rect { x: value.x + 8.0, y: value.y + (value.h - 16.0) / 2.0, w: 16.0, h: 16.0 }
+            spot(mut v, "v${p.key}", box, ui.StyleId.none()) { mut v => draw_value(s, mut v, i, p, box) }
+        } else {
+            spot(mut v, "v${p.key}", value, style) { mut v => draw_value(s, mut v, i, p, value) }
+        }
+    }
+    let add = add_property_rect(s, at)
+    quiet(s, mut v, "addprop", .Plus, "Add a property", add, .Head { msg: .Open { popup: .NewProp } })
+    let line = ui.Rect { x: left, y: add.y + PROP_ROW + 12.0, w: width, h: 1.0 }
+    spot(mut v, "rule", line, v.style(ui.Style { bg: .Some(rgb(c.line)) })) { mut _v => {} }
+}
+
+/// Drawn over the whole width of the main area, `head_height` high.
+pub fn draw_head(s: State, mut v: ui.View<Msg>) {
+    let at = head_at(s)
+    let c = s.look.color
+    let (left, width) = s.column()
+    let main = s.main_width()
+    let covered = at.cover_h > 0.0
+    v.stack("parts", ui.Box { h: .Fixed(at.total) }) { mut v =>
+        if covered { draw_cover(s, mut v, main) }
+        draw_text(s, mut v, .Title, ui.Rect { x: left, y: at.title_y, w: width, h: at.title_h })
+        if at.intro_h > 0.0 { draw_text(s, mut v, .Intro, ui.Rect { x: left, y: at.intro_y, w: width, h: at.intro_h }) }
+        if s.head.row { draw_props(s, mut v, at) }
+        if !s.head.icon.is_empty() {
+            let r = icon_rect(left, at)
+            let style = v.style(ui.Style { radius: 8.0, hover_bg: .Some(hover_tint(s.look)) })
+            spot(mut v, "icon", r, style) { mut v =>
+                let _ = v.paint_text(s.head.icon, ui.PaintText { at: ui.Rect { x: 0.0, y: 2.0, w: r.w, h: r.h - 2.0 }, color: rgb(c.ink), font: ui.Font.aligned(ICON_SIZE, slot(.Body), .Center) })
+                v.on_click(.Head { msg: .Open { popup: .Icons } })
+            }
+        }
+        draw_add(s, mut v, at)
+    }
+}
+
+/// Add icon, cover and description: they show while the pointer is over the head.
+priv fn draw_add(s: State, mut v: ui.View<Msg>, at: HeadAt) {
+    let (left, width) = s.column()
+    let need_icon = s.head.icon.is_empty()
+    let need_cover = s.head.cover.is_empty()
+    let need_intro = s.head.intro.is_empty() && s.head.focus != .Some(.Intro)
+    if !(need_icon || need_cover || need_intro) { return }
+    let row = if need_icon {
+        ui.Rect { x: left - 7.0, y: at.title_y - 32.0, w: width, h: 26.0 }
+    } else {
+        ui.Rect { x: left + ICON_W + 6.0, y: if need_cover { at.icon_y + 26.0 } else { COVER + 8.0 }, w: std.num.max(width - ICON_W - 6.0, 120.0), h: 26.0 }
+    }
+    let shown = v.style(ui.Style { inherit_hover: true, opacity: 0.0, hover_opacity: .Some(1.0) })
+    spot(mut v, "add", row, shown) { mut v =>
+        let x: f32 = 0.0
+        if need_icon {
+            quiet(s, mut v, "addicon", .Sigma, "Add icon", ui.Rect { x, y: 0.0, w: 92.0, h: 26.0 }, .Head { msg: .Open { popup: .Icons } })
+            x += 94.0
+        }
+        if need_cover {
+            quiet(s, mut v, "addcover", .Image, "Add cover", ui.Rect { x, y: 0.0, w: 100.0, h: 26.0 }, .Head { msg: .Open { popup: .Cover } })
+            x += 102.0
+        }
+        if need_intro {
+            quiet(s, mut v, "addintro", .AlignLeft, "Add description", ui.Rect { x, y: 0.0, w: 132.0, h: 26.0 }, .Head { msg: .Focus { part: .Intro } })
+        }
+    }
+}
+
+/// How wide each crumb is drawn: the ones between the ends give way first, then the first one.
+pub fn crumb_widths(natural: Vec<f32>, room: f32) -> Vec<f32> {
+    let out = natural.clone()
+    let n = out.len()
+    if n == 0 { return out }
+    let total: f32 = 0.0
+    for w in out { total += w }
+    let over = total - room
+    // Middle ones down to an icon and a few letters, then the first, then the open page.
+    for i in 1..n.checked_sub(1) ?? 0 {
+        if over <= 0.0 { break }
+        let cut = std.num.min(over, std.num.max(out[i] - 44.0, 0.0))
+        out[i] -= cut
+        over -= cut
+    }
+    if n > 1 && over > 0.0 {
+        let cut = std.num.min(over, std.num.max(out[0] - 44.0, 0.0))
+        out[0] -= cut
+        over -= cut
+    }
+    if over > 0.0 { out[n - 1] = std.num.max(out[n - 1] - over, 44.0) }
+    out
+}
+
+priv fn draw_crumbs(s: State, mut v: ui.View<Msg>, from: f32, room: f32) {
+    let x = from
+    let look = s.look
+    let c = look.color
+    let n = s.head.crumbs.len()
+    let natural: Vec<f32> = []
+    for i in 0..n {
+        let (_, _, title) = s.head.crumbs[i].clone()
+        natural.push(std.f32.ceil(kit.text_width(mut v, title, kit.TEXT, slot(.Body))) + 36.0)
+    }
+    let widths = crumb_widths(natural, std.num.max(room - 14.0 * (n.checked_sub(1) ?? 0).to_f32(), 44.0))
+    let high = 28.0
+    for i in 0..n {
+        let (id, icon, title) = s.head.crumbs[i].clone()
+        if i > 0 {
+            spot(mut v, "s$i", ui.Rect { x, y: 9.0, w: 14.0, h: high }, ui.StyleId.none()) { mut v =>
+                words(mut v, "/", ui.Rect { x: 0.0, y: 0.0, w: 14.0, h: high }, 13.0, rgb(c.muted).with_alpha(0.7), .Body, .Center)
+            }
+            x += 14.0
+        }
+        let w = widths[i]
+        let ink = rgb(if i + 1 == n { c.ink } else { c.soft })
+        spot(mut v, "c$i", ui.Rect { x, y: 9.0, w, h: high }, hover_style(s, mut v)) { mut v =>
+            v.on_click(.Go { id })
+            // Under this much there is room for the icon alone. The words go first: what is painted after a node
+            // does not show, and a drawn icon is a node.
+            if w >= std.num.min(natural[i], 58.0) { words(mut v, title, ui.Rect { x: 28.0, y: 0.0, w: w - 33.0, h: high }, kit.TEXT, ink, .Body, .Left) }
+            if icon.is_empty() || std.text.is_ascii_alnum(icon.byte(0)) {
+                kit.icon(mut v, .FileText, 7.0, 6.5, 15.0, ink, kit.STROKE)
+            } else {
+                words(mut v, icon, ui.Rect { x: 6.0, y: 0.0, w: 22.0, h: high }, 14.0, ink, .Body, .Left)
+            }
+        }
+        x += w
+    }
+}
+
+priv fn bar_button(s: State, mut v: ui.View<Msg>, key: str, icon: kit.Icon, x: f32, color: ui.Color, msg: Option<Msg>) {
+    let style = if msg is .Some(_) { hover_style(s, mut v) } else { v.style(ui.Style { opacity: 0.36 }) }
+    spot(mut v, key, ui.Rect { x, y: 9.0, w: 28.0, h: 28.0 }, style) { mut v =>
+        if msg is .Some(m) { v.on_click(m.clone()) }
+        kit.icon(mut v, icon, 5.0, 5.0, 18.0, color, kit.STROKE)
+    }
+}
+
+/// Give this the keyboard (`cmds.focus(title_id())`) to put the cursor in the open page's title, as after making a page.
+pub fn title_id() -> ui.Id { ui.key("root").child("app").child("main").child("bar").child("tools").child("title-door") }
+
+pub fn draw_bar(s: State, mut v: ui.View<Msg>) {
+    let look = s.look
+    let c = look.color
+    let main = s.main_width()
+    let k = kit_look(look)
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'o' }, cmd, .Head { msg: .Import })
+    if s.screen == .Page { v.key(.Char { ch: 'e' }, ui.Mods { cmd: true, shift: true }, .Head { msg: .ExportPage }) }
+    v.stack("tools", ui.Box { h: .Fixed(look.space.bar) }) { mut v =>
+        let x: f32 = 12.0
+        if !s.sidebar {
+            x = LIGHTS
+            bar_button(s, mut v, "side", .PanelLeft, x, rgb(c.soft), .Some(.Sidebar))
+            x += 30.0
+        }
+        bar_button(s, mut v, "back", .ChevronLeft, x, rgb(c.soft), if s.history.back.is_empty() { .None } else { .Some(.Travel { back: true }) })
+        bar_button(s, mut v, "ahead", .ChevronRight, x + 30.0, rgb(c.soft), if s.history.ahead.is_empty() { .None } else { .Some(.Travel { back: false }) })
+        x += 70.0
+        if s.screen != .Page {
+            let name = match s.screen { .Home => "Home", .Tasks => "Tasks", .Trash => "Trash", .Page => "" }
+            words(mut v, name, ui.Rect { x: x + 8.0, y: 9.0, w: 120.0, h: 28.0 }, kit.TEXT, rgb(c.ink), .Body, .Left)
+            spot(mut v, "new", ui.Rect { x: main - 118.0, y: 8.0, w: 104.0, h: 30.0 }, ui.StyleId.none()) { mut v =>
+                kit.primary_button(mut v, "b", .Some(.Plus), "New page", k, .Head { msg: .NewPage })
+            }
+            return
+        }
+        // Holds `title_id` and passes the keyboard on to the title.
+        v.stack("title-door", ui.Box { w: .Fixed(1.0), h: .Fixed(1.0) }) { mut _v => }
+        v.on_input() { move e => if e.kind is .Focus { .Send(.Head { msg: .Focus { part: .Title } }) } else { .Pass } }
+        let narrow = main < 560.0
+        let export_w: f32 = if narrow { 28.0 } else { 80.0 }
+        let right = main - 14.0
+        let more_x = right - 28.0
+        let star_x = more_x - 32.0
+        let export_x = star_x - export_w - 6.0
+        draw_crumbs(s, mut v, x, export_x - x - 10.0)
+        spot(mut v, "export", ui.Rect { x: export_x, y: 9.0, w: export_w, h: 28.0 }, hover_style(s, mut v)) { mut v =>
+            v.on_click(.Head { msg: .ExportPage })
+            if !narrow { words(mut v, "Export", ui.Rect { x: 28.0, y: 0.0, w: 50.0, h: 28.0 }, kit.TEXT, rgb(c.soft), .Body, .Left) }
+            kit.icon(mut v, .Upload, 6.0, 6.0, 16.0, rgb(c.soft), kit.STROKE)
+        }
+        bar_button(s, mut v, "star", if s.head.favorite { .StarFilled } else { .Star }, star_x, rgb(if s.head.favorite { c.red } else { c.soft }), .Some(.Head { msg: .Favorite }))
+        bar_button(s, mut v, "more", .Ellipsis, more_x, rgb(c.soft), .Some(.Head { msg: .Open { popup: .More } }))
+    }
+}

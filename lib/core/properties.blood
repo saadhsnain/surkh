@@ -1,0 +1,219 @@
+namespace core
+
+@derive(std.Json)
+priv struct Choice {
+    name: str = ""
+    color: str = ""
+}
+
+// Parallel to `columns`; older workspaces have none and read as text.
+@derive(std.Json)
+priv struct Property {
+    id: u64 = 0
+    kind: str = "text"
+    choices: Vec<Choice> = []
+}
+
+priv fn known_kind(kind: str) -> bool {
+    kind == "text" || kind == "number" || kind == "select" || kind == "multi" || kind == "date"
+        || kind == "checkbox" || kind == "url" || kind == "email" || kind == "phone"
+        || kind == "created" || kind == "edited"
+}
+
+priv fn pad_schema(mut p: Page) {
+    while p.schema.len() < p.columns.len() { p.schema.push(Property {}) }
+}
+
+priv fn pad_tints(mut p: Page) {
+    while p.tints.len() < p.stages.len() { p.tints.push("") }
+}
+
+priv fn swapped<T: Clone>(items: Vec<T>, a: u64, b: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    for j in 0..items.len() {
+        let k = if j == a { b } else if j == b { a } else { j }
+        out.push(items[k].clone())
+    }
+    out
+}
+
+priv fn without<T: Clone>(items: Vec<T>, n: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    for j in 0..items.len() {
+        if j != n { out.push(items[j].clone()) }
+    }
+    out
+}
+
+// A column change has to reach every row, including trashed ones, so a
+// restored row still lines up with its properties.
+priv fn change_column(mut pages: Vec<Page>, db: u64, op: str, n: u64, value: str) -> bool {
+    if n >= pages[db].columns.len() { return false }
+    pad_schema(mut pages[db])
+    let parent = pages[db].id
+    if op == "kind" {
+        if !known_kind(value) { return false }
+        pages[db].schema[n].kind = value.clone()
+        if value == "select" || value == "multi" {
+            for j in 0..pages.len() {
+                if pages[j].parent != parent { continue }
+                let cell = pages[j].cells.get_cloned(n) ?? ""
+                for part in cell.split("\n") {
+                    let choices = pages[db].schema[n].choices.len()
+                    if part.is_empty() || find_choice(pages[db].schema[n].choices, part) < choices { continue }
+                    pages[db].schema[n].choices.push(Choice { name: part.clone() })
+                }
+            }
+        }
+        return true
+    }
+    if op == "remove_column" {
+        pages[db].columns = without(pages[db].columns, n)
+        pages[db].schema = without(pages[db].schema, n)
+        for row in mut pages {
+            if row.parent == parent && n < row.cells.len() { row.cells = without(row.cells, n) }
+        }
+        return true
+    }
+    if op != "duplicate_column" { return false }
+    let label = "${pages[db].columns[n]} (copy)"
+    pages[db].columns.push(label)
+    let copy = pages[db].schema[n].clone()
+    copy.id = 0
+    pages[db].schema.push(move copy)
+    let width = pages[db].columns.len()
+    for row in mut pages {
+        if row.parent != parent || n >= row.cells.len() { continue }
+        let cell = row.cells[n].clone()
+        if row.cells.len() < width { row.cells.reserve(width - row.cells.len()) }
+        while row.cells.len() < width { row.cells.push("") }
+        row.cells[width - 1] = cell
+    }
+    true
+}
+
+// Replaces one option inside a cell, which holds one per line.
+priv fn relabel(cell: str, old: str, label: str) -> str {
+    let out = ""
+    for part in cell.split("\n") {
+        let next = if part == old { label } else { part }
+        if next.is_empty() { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(next)
+    }
+    out
+}
+
+priv fn find_choice(choices: Vec<Choice>, label: str) -> u64 {
+    for j in 0..choices.len() {
+        if choices[j].name == label { return j }
+    }
+    choices.len()
+}
+
+// Options of a select column. An empty `old` adds, an empty `value` deletes,
+// both together rename.
+priv fn change_choice(mut pages: Vec<Page>, db: u64, op: str, n: u64, old: str, value: str) -> bool {
+    if n >= pages[db].columns.len() { return false }
+    pad_schema(mut pages[db])
+    let count = pages[db].schema[n].choices.len()
+    let at = find_choice(pages[db].schema[n].choices, old)
+    let label = value.trim().clone()
+    if op == "choice" && old.is_empty() {
+        if label.is_empty() || find_choice(pages[db].schema[n].choices, label) < count { return false }
+        pages[db].schema[n].choices.push(Choice { name: label })
+        return true
+    }
+    if at == count { return false }
+    if op == "recolor" {
+        pages[db].schema[n].choices[at].color = value.clone()
+        return true
+    }
+    if op == "reorder" {
+        let other = if value == "down" { at + 1 } else {
+            if at == 0 { return false }
+            at - 1
+        }
+        if other >= count { return false }
+        pages[db].schema[n].choices = swapped(pages[db].schema[n].choices, at, other)
+        return true
+    }
+    if label == old { return true }
+    if find_choice(pages[db].schema[n].choices, label) < count { return false }
+    if label.is_empty() {
+        pages[db].schema[n].choices = without(pages[db].schema[n].choices, at)
+    } else {
+        pages[db].schema[n].choices[at].name = label.clone()
+    }
+    let key = "p${pages[db].schema[n].id}"
+    retarget_rules(mut pages[db], key, old, label)
+    let parent = pages[db].id
+    for row in mut pages {
+        if row.parent == parent && n < row.cells.len() { row.cells[n] = relabel(row.cells[n], old, label) }
+    }
+    true
+}
+
+// Statuses work like options, except a database always keeps at least one and
+// every row always has one.
+priv fn change_stage(mut pages: Vec<Page>, db: u64, op: str, old: str, value: str) -> bool {
+    if pages[db].stages.is_empty() { return false }
+    let count = pages[db].stages.len()
+    let label = value.trim().clone()
+    pad_tints(mut pages[db])
+    if op == "choice" && old.is_empty() {
+        if label.is_empty() || pages[db].stages.contains(label) { return false }
+        pages[db].stages.push(label)
+        pages[db].tints.push("")
+        return true
+    }
+    let at = 0u64
+    while at < count && pages[db].stages[at] != old { at += 1 }
+    if at == count { return false }
+    if op == "recolor" {
+        pages[db].tints[at] = value.clone()
+        return true
+    }
+    if op == "choice" && !label.is_empty() { return rename_stage(mut pages, db, at, label) }
+    // Rows without a stored status follow the first one, so pin them down
+    // before the order changes.
+    let parent = pages[db].id
+    let first = pages[db].stages[0].clone()
+    for row in mut pages {
+        if row.parent == parent && row.stage.is_empty() { row.stage = first.clone() }
+    }
+    if op == "reorder" {
+        let other = if value == "down" { at + 1 } else {
+            if at == 0 { return false }
+            at - 1
+        }
+        if other >= count { return false }
+        pages[db].stages = swapped(pages[db].stages, at, other)
+        pages[db].tints = swapped(pages[db].tints, at, other)
+        return true
+    }
+    if count == 1 { return false }
+    retarget_rules(mut pages[db], "status", old, "")
+    pages[db].stages = without(pages[db].stages, at)
+    pages[db].tints = without(pages[db].tints, at)
+    let fallback = pages[db].stages[0].clone()
+    for row in mut pages {
+        if row.parent == parent && row.stage == old { row.stage = fallback.clone() }
+    }
+    true
+}
+
+test "deleting a column shifts every row, trashed ones too" {
+    let pages: Vec<Page> = [
+        Page { id: 1, table: "T", columns: ["A", "B"] },
+        Page { id: 2, parent: 1, trash: true, cells: ["a", "b"] },
+    ]
+    assert change_column(mut pages, 0, "remove_column", 0, "")
+    assert pages[1].cells[0] == "b"
+    assert pages[0].columns[0] == "B"
+}
+
+test "the last status cannot be deleted" {
+    let pages: Vec<Page> = [Page { id: 1, stages: ["Only"] }]
+    assert !change_stage(mut pages, 0, "choice", "Only", "")
+}

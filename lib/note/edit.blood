@@ -1,0 +1,56 @@
+/// Finding lines and letters in the file.
+namespace note
+
+/// Where the line that holds byte `at` starts, and where it ends without its line break.
+pub fn line_around(src: view str, at: u64) -> (u64, u64) {
+    let start = std.num.min(at, src.len())
+    while start > 0 && src.byte(start - 1) != '\n' { start -= 1 }
+    let end = std.num.min(at, src.len())
+    while end < src.len() && src.byte(end) != '\n' { end += 1 }
+    if end > start && src.byte(end - 1) == '\r' { end -= 1 }
+    (start, end)
+}
+
+/// The first byte after the line break at or after `at`.
+pub fn next_line(src: view str, at: u64) -> u64 {
+    let i = at
+    while i < src.len() && src.byte(i) != '\n' { i += 1 }
+    std.num.min(i + 1, src.len())
+}
+
+/// The byte of the text in front of which the cursor stands when it is at `at` in the file. `places` comes from `Block.places`.
+pub fn find_in_text(places: Vec<u64>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = places.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if places[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    std.num.min(lo, std.num.max(places.len(), 1) - 1)
+}
+
+/// A line of the file as it can be drawn, and the place of each of its bytes. Tabs become spaces.
+pub fn raw_line(line: view str, from: u64) -> (str, Vec<u64>) {
+    let places: Vec<u64> = Vec.with_capacity(line.len() + 1)
+    for i in 0..line.len() {
+        let wide: u64 = if line.byte(i) == '\t' { 4 } else { 1 }
+        for _ in 0..wide { places.push(from + i) }
+    }
+    places.push(from + line.len())
+    let shown = line.to_owned()
+    if shown.contains("\t") { shown = shown.replace("\t", "    ") }
+    (move shown, move places)
+}
+
+/// Where the box of the task that starts with block `b` keeps its mark: the byte between `[` and `]`.
+pub fn Block.task_mark(b: Block, src: view str) -> Option<u64> {
+    let .Task { .. } = b.marker else { return .None }
+    let (from, to) = line_around(src, b.start)
+    for i in from..to {
+        if src.byte(i) == '[' {
+            if i + 2 < to && src.byte(i + 2) == ']' { return .Some(i + 1) }
+            return .None
+        }
+    }
+    .None
+}

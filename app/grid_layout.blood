@@ -1,0 +1,559 @@
+/// Where everything in the database stands. `geo_of` measures once per change of the sheet; what depends on the
+/// window is worked out again each frame and is only as long as the columns.
+namespace surkh
+
+const GRID_TOP: f32 = 24.0
+const NAME_H: f32 = 31.0
+const NAME_GAP: f32 = 6.0
+const TABS_H: f32 = 48.0
+const SEARCH_H: f32 = 42.0
+const CHIPS_H: f32 = 38.0
+const HEAD_H: f32 = 36.0
+const ROW_H: f32 = 40.0
+const LINE_H: f32 = 20.0
+const GROUP_H: f32 = 46.0
+const FOOT_H: f32 = 34.0
+const NEW_H: f32 = 40.0
+const BAR_H: f32 = 12.0
+const GRID_BOTTOM: f32 = 20.0
+const END_W: f32 = 40.0
+/// Room beside the edge of a column that takes hold of it.
+const GRIP: f32 = 4.0
+const BOARD_TOP: f32 = 18.0
+const BOARD_GAP: f32 = 16.0
+const BOARD_HEAD: f32 = 24.0
+const CARD_PAD: f32 = 12.0
+const CARD_GAP: f32 = 10.0
+
+/// One line of the table: a group's heading or a row.
+@derive(Copy)
+pub struct GridItem {
+    group: u64
+    row: u64
+    y: f32
+    h: f32
+}
+
+/// A card of the board.
+@derive(Copy)
+pub struct GridCard { row: u64, y: f32, h: f32 }
+
+pub struct Geo {
+    /// The width each property would like, by place in the sheet.
+    widths: Vec<f32> = []
+    items: Vec<GridItem> = []
+    /// The height of all items.
+    body: f32 = 0.0
+    /// For a board, the cards of each group, and the height of the tallest column.
+    cards: Vec<Vec<GridCard>> = []
+    board_h: f32 = 0.0
+}
+
+/// What the pointer is over. `row` indexes the sheet's rows and `col` its properties.
+@derive(Copy, Eq)
+pub enum GridZone {
+    Out
+    Head { col: u64 }
+    Edge { col: u64 }
+    Add
+    Cell { row: u64, col: u64 }
+    Open { row: u64 }
+    Link { row: u64, col: u64 }
+    More { row: u64 }
+    Foot { col: u64 }
+    NewRow
+    Card { group: u64, row: u64 }
+    CardNew { group: u64 }
+    Bar
+}
+
+@derive(Copy)
+pub struct GridColumn { prop: u64, x: f32, w: f32, frozen: bool }
+
+/// The tops of the parts of the database, from its own top.
+@derive(Copy)
+pub struct GridPlaces { name: f32, tabs: f32, search: f32, chips: f32, area: f32, total: f32 }
+
+pub fn State.text_px(s: State, text: str, size: f32, face: rich.Face) -> f32 {
+    rich.plain_width(text, face, s.kind.kit.adv) * size
+}
+
+priv fn grid_wide(kind: Type, text: str, size: f32, face: rich.Face) -> f32 { rich.plain_width(text, face, kind.kit.adv) * size }
+
+/// Breaks `text` at spaces into lines no wider than `room`. A word too long for a line stays on one.
+fn grid_wrap(kind: Type, text: str, size: f32, face: rich.Face, room: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split("\n") {
+        let line = ""
+        for word in part.split(" ") {
+            let next = if line.is_empty() { word.clone() } else { "$line $word" }
+            if !line.is_empty() && grid_wide(kind, next, size, face) > room {
+                out.push(line)
+                line = word.clone()
+            } else {
+                line = next
+            }
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn grid_natural(sheet: core.Sheet, c: u64, kind: Type) -> f32 {
+    let p = sheet.props[c]
+    if p.px > 0 { return p.px.to_f32() }
+    let most = grid_wide(kind, p.name, 13.0, .Body) + 48.0
+    for r in sheet.rows {
+        let v = r.shown[c]
+        if v.is_empty() { continue }
+        let w = if p.kind == "title" {
+            grid_wide(kind, v, 14.0, .Bold) + 96.0
+        } else if core.has_options(p.kind) {
+            let sum: f32 = 20.0
+            for part in r.values[c].split("\n") { sum += grid_wide(kind, part, 12.5, .Body) + 35.0 }
+            sum
+        } else {
+            grid_wide(kind, v, 14.0, .Body) + if p.kind == "url" || p.kind == "email" || p.kind == "phone" { 50.0 } else { 26.0 }
+        }
+        most = std.num.max(most, w)
+    }
+    let least: f32 = if p.kind == "title" { 250.0 } else { 140.0 }
+    let limit: f32 = if p.wrap { least } else { 420.0 }
+    std.num.clamp(most.ceil(), least, limit)
+}
+
+/// How much room a wrapped cell has for its words.
+fn grid_wrap_room(kind: str, width: f32) -> f32 { std.num.max(width - if kind == "title" { 90.0 } else { 26.0 }, 20.0) }
+
+priv fn grid_row_height(sheet: core.Sheet, r: u64, widths: Vec<f32>, kind: Type) -> f32 {
+    let lines: u64 = 1
+    for c in 0..sheet.props.len() {
+        let p = sheet.props[c]
+        if !p.wrap || p.hidden || core.has_options(p.kind) || p.kind == "checkbox" { continue }
+        let face: rich.Face = if p.kind == "title" { .Bold } else { .Body }
+        lines = std.num.max(lines, grid_wrap(kind, sheet.rows[r].shown[c], 14.0, face, grid_wrap_room(p.kind, widths[c])).len())
+    }
+    if lines == 1 { ROW_H } else { lines.to_f32() * LINE_H + 20.0 }
+}
+
+/// What a card shows of a property: 0 when nothing.
+fn grid_card_line(sheet: core.Sheet, r: u64, c: u64) -> f32 {
+    let p = sheet.props[c]
+    if p.hidden || p.kind == "title" || p.key == sheet.group { return 0.0 }
+    let v = sheet.rows[r].values[c]
+    if p.kind == "checkbox" { return if core.is_checked(v) { 18.0 } else { 0.0 } }
+    if v.is_empty() { return 0.0 }
+    if core.has_options(p.kind) { 23.0 } else { 18.0 }
+}
+
+priv fn grid_card_height(sheet: core.Sheet, r: u64) -> f32 {
+    let h: f32 = 2.0 * CARD_PAD + 23.0
+    for c in 0..sheet.props.len() {
+        let line = grid_card_line(sheet, r, c)
+        if line > 0.0 { h += line + 4.0 }
+    }
+    h
+}
+
+pub fn geo_of(sheet: core.Sheet, kind: Type) -> Geo {
+    let geo = Geo {}
+    if sheet.board {
+        for g in sheet.groups {
+            let cards: Vec<GridCard> = []
+            let y = BOARD_HEAD
+            for r in g.rows {
+                let h = grid_card_height(sheet, r)
+                cards.push(GridCard { row: r, y: y + CARD_GAP, h })
+                y += CARD_GAP + h
+            }
+            geo.board_h = std.num.max(geo.board_h, y + 8.0 + 36.0)
+            geo.cards.push(cards)
+        }
+        return geo
+    }
+    for c in 0..sheet.props.len() { geo.widths.push(grid_natural(sheet, c, kind)) }
+    let y: f32 = 0.0
+    let items: Vec<GridItem> = []
+    if sheet.group.is_empty() {
+        for r in 0..sheet.rows.len() {
+            let h = grid_row_height(sheet, r, geo.widths, kind)
+            items.push(GridItem { group: core.NONE, row: r, y, h })
+            y += h
+        }
+    } else {
+        for g in 0..sheet.groups.len() {
+            if sheet.groups[g].rows.is_empty() { continue }
+            items.push(GridItem { group: g, row: core.NONE, y, h: GROUP_H })
+            y += GROUP_H
+            for r in sheet.groups[g].rows {
+                let h = grid_row_height(sheet, r, geo.widths, kind)
+                items.push(GridItem { group: core.NONE, row: r, y, h })
+                y += h
+            }
+        }
+    }
+    geo.items = items
+    geo.body = y
+    geo
+}
+
+/// The first item that reaches below `y`, counted from the top of the body.
+fn grid_first_item(items: Vec<GridItem>, y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if items[mid].y + items[mid].h <= y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The columns on show, with their places in the table.
+pub fn State.grid_columns(s: State) -> Vec<GridColumn> {
+    let sheet = s.grid.sheet
+    let out: Vec<GridColumn> = []
+    let sum: f32 = END_W
+    let flex: u64 = 0
+    let free: u64 = 0
+    for c in 0..sheet.props.len() {
+        let p = sheet.props[c]
+        if p.hidden || c >= s.grid.geo.widths.len() { continue }
+        let w = s.grid.geo.widths[c]
+        sum += w
+        if p.px == 0 && !p.wrap {
+            free += 1
+            if grid_stretches(p.kind) { flex += 1 }
+        }
+        out.push(GridColumn { prop: c, x: 0.0, w, frozen: p.frozen })
+    }
+    let extra = std.num.max(s.text_width() - sum, 0.0)
+    let takers = if flex > 0 { flex } else { free }
+    let x: f32 = 0.0
+    let given: u64 = 0
+    for i in 0..out.len() {
+        let p = sheet.props[out[i].prop]
+        if takers > 0 && extra > 0.0 && p.px == 0 && !p.wrap && (flex == 0 || grid_stretches(p.kind)) {
+            let share = (extra / takers.to_f32()).floor()
+            given += 1
+            out[i].w += if given == takers { extra - share * (takers - 1).to_f32() } else { share }
+        }
+        out[i].x = x
+        x += out[i].w
+    }
+    out
+}
+
+priv fn grid_stretches(kind: str) -> bool { kind == "title" || kind == "text" || kind == "url" || kind == "email" || kind == "multi" }
+
+/// How wide the table or the board is, which may be more than the page's column.
+pub fn State.content_width(s: State) -> f32 {
+    if s.grid.sheet.board {
+        let n = s.grid.sheet.groups.len().to_f32()
+        return n * s.board_column() + std.num.max(n - 1.0, 0.0) * BOARD_GAP
+    }
+    let w: f32 = END_W
+    for c in s.grid_columns() { w += c.w }
+    w
+}
+
+pub fn State.board_column(s: State) -> f32 {
+    let n = std.num.max(s.grid.sheet.groups.len(), 1u64).to_f32()
+    std.num.clamp(((s.text_width() - (n - 1.0) * BOARD_GAP) / n).floor(), 200.0, 330.0)
+}
+
+fn State.most_scroll(s: State) -> f32 { std.num.max(s.content_width() - s.text_width(), 0.0) }
+
+fn State.sideways(s: State) -> f32 { std.num.clamp(s.grid.scroll_x, 0.0, s.most_scroll()) }
+
+fn State.scroll_grid(mut s: State, to: f32) { s.grid.scroll_x = std.num.clamp(to, 0.0, s.most_scroll()) }
+
+/// How wide the columns that stay in place are. A table too narrow to hold them lets them go.
+fn State.frozen_width(s: State, cols: Vec<GridColumn>) -> f32 {
+    let w: f32 = 0.0
+    for c in cols { if c.frozen { w = c.x + c.w } }
+    if w > s.text_width() - 80.0 { 0.0 } else { w }
+}
+
+fn State.has_chips(s: State) -> bool { !s.grid.sheet.filters.is_empty() || !s.grid.sheet.sorts.is_empty() }
+
+/// The height of the table or board, without what follows it.
+priv fn State.area_height(s: State) -> f32 {
+    let bar = if s.most_scroll() > 0.0 { BAR_H } else { 0.0 }
+    if s.grid.sheet.board { return BOARD_TOP + s.grid.geo.board_h + bar }
+    HEAD_H + s.grid.geo.body + FOOT_H + bar + NEW_H
+}
+
+pub fn State.grid_places(s: State) -> GridPlaces {
+    let tabs = GRID_TOP + NAME_H + NAME_GAP
+    let search = tabs + TABS_H
+    let chips = search + if s.grid.searching { SEARCH_H } else { 0.0 }
+    let area = chips + if s.has_chips() { CHIPS_H } else { 0.0 }
+    GridPlaces { name: GRID_TOP, tabs, search, chips, area, total: area + s.area_height() + GRID_BOTTOM }
+}
+
+/// The height that `draw_grid` takes, under the head and above the text.
+pub fn grid_height(s: State) -> f32 { if s.grid.db == 0 { 0.0 } else { s.grid_places().total } }
+
+/// The window point of the table's top left corner.
+fn State.area_origin(s: State) -> (f32, f32) {
+    let (left, _) = s.column()
+    let (x, y) = s.main_origin()
+    (x + left, y + head_height(s) + s.grid_places().area - ui.engine.points(s.pane.reader.list.offset()))
+}
+
+/// The cell of a row and a property, in window points.
+pub fn State.cell_rect(s: State, row: u64, key: str) -> ui.Rect {
+    let (x, y) = s.area_origin()
+    let cols = s.grid_columns()
+    let frozen = s.frozen_width(cols)
+    for it in s.grid.geo.items {
+        if it.row == core.NONE || s.grid.sheet.rows[it.row].id != row { continue }
+        for c in cols {
+            if s.grid.sheet.props[c.prop].key != key { continue }
+            let left = if c.frozen && frozen > 0.0 { c.x } else { c.x - s.sideways() }
+            return ui.Rect { x: x + left, y: y + HEAD_H + it.y, w: c.w, h: it.h }
+        }
+    }
+    ui.Rect { x, y, w: 160.0, h: ROW_H }
+}
+
+/// Scrolls the table and the page so that a cell is on show.
+pub fn State.reveal_cell(mut s: State, row: u64, key: str) {
+    if s.grid.sheet.board { return }
+    let cols = s.grid_columns()
+    let frozen = s.frozen_width(cols)
+    for c in cols {
+        if s.grid.sheet.props[c.prop].key != key || (c.frozen && frozen > 0.0) { continue }
+        if c.x - s.sideways() < frozen { s.scroll_grid(c.x - frozen) }
+        else if c.x + c.w - s.sideways() > s.text_width() { s.scroll_grid(c.x + c.w - s.text_width()) }
+    }
+    let at = s.cell_rect(row, key)
+    let top = at.y - s.look.space.bar
+    let view = s.view_height()
+    if top < 0.0 { let _ = s.pane.reader.list.scroll_by(top - 8.0) }
+    else if top + at.h > view { let _ = s.pane.reader.list.scroll_by(top + at.h - view + 48.0) }
+}
+
+/// What stands at a point of the table's area.
+pub fn State.zone_at(s: State, x: f32, y: f32) -> GridZone {
+    if s.grid.db == 0 || x < 0.0 || x >= s.text_width() || y < 0.0 { return .Out }
+    if s.grid.sheet.board { return s.board_zone(x, y) }
+    let cols = s.grid_columns()
+    let frozen = s.frozen_width(cols)
+    // The place in the table under the pointer.
+    let tx = if x < frozen { x } else { x + s.sideways() }
+    let edge = s.edge_at(cols, frozen, x, y)
+    if edge is .Some(c) { return .Edge { col: c } }
+    let col: Option<u64> = .None
+    for c in cols { if tx >= c.x && tx < c.x + c.w && (x < frozen) == (c.frozen && frozen > 0.0) { col = .Some(c.prop) } }
+    let end = if cols.is_empty() { 0.0 } else { cols[cols.len() - 1].x + cols[cols.len() - 1].w }
+    if y < HEAD_H {
+        if col is .Some(c) { return .Head { col: c } }
+        return if tx >= end && tx < end + END_W { .Add } else { .Out }
+    }
+    let down = y - HEAD_H
+    let body = s.grid.geo.body
+    if down < body {
+        let i = grid_first_item(s.grid.geo.items, down)
+        if i >= s.grid.geo.items.len() || s.grid.geo.items[i].row == core.NONE { return .Out }
+        let it = s.grid.geo.items[i]
+        if col is .None { return if tx >= end && tx < end + END_W { .More { row: it.row } } else { .Out } }
+        let c = col ?? 0
+        let p = s.grid.sheet.props[c]
+        let right = s.column_right(cols, c) - tx
+        if p.kind == "title" && right >= 4.0 && right < 58.0 { return .Open { row: it.row } }
+        if (p.kind == "url" || p.kind == "email" || p.kind == "phone") && right >= 4.0 && right < 26.0 && !grid_link(p.kind, s.grid.sheet.rows[it.row].values[c]).is_empty() { return .Link { row: it.row, col: c } }
+        return .Cell { row: it.row, col: c }
+    }
+    let under = down - body
+    if under < FOOT_H { return if col is .Some(c) { .Foot { col: c } } else { .Out } }
+    let after = under - FOOT_H
+    if s.most_scroll() > 0.0 {
+        if after < BAR_H { return .Bar }
+        return if after < BAR_H + NEW_H && x < 100.0 { .NewRow } else { .Out }
+    }
+    if after >= 2.0 && after < NEW_H && x < 100.0 { .NewRow } else { .Out }
+}
+
+priv fn State.column_right(_s: State, cols: Vec<GridColumn>, prop: u64) -> f32 {
+    for c in cols { if c.prop == prop { return c.x + c.w } }
+    0.0
+}
+
+/// The column whose right edge is under the pointer, in the heading row.
+priv fn State.edge_at(s: State, cols: Vec<GridColumn>, frozen: f32, x: f32, y: f32) -> Option<u64> {
+    if y >= HEAD_H { return .None }
+    for c in cols {
+        let stays = c.frozen && frozen > 0.0
+        let right = if stays { c.x + c.w } else { c.x + c.w - s.sideways() }
+        if !stays && right < frozen - GRIP { continue }
+        if std.f32.abs(x - right) <= GRIP { return .Some(c.prop) }
+    }
+    .None
+}
+
+priv fn State.board_zone(s: State, x: f32, y: f32) -> GridZone {
+    let down = y - BOARD_TOP
+    if down >= s.grid.geo.board_h { return if s.most_scroll() > 0.0 && down < s.grid.geo.board_h + BAR_H { .Bar } else { .Out } }
+    let step = s.board_column() + BOARD_GAP
+    let tx = x + s.sideways()
+    let g = (tx / step).to_u64()
+    if g >= s.grid.geo.cards.len() || tx - g.to_f32() * step >= s.board_column() || down < 0.0 { return .Out }
+    let end = BOARD_HEAD
+    for card in s.grid.geo.cards[g] {
+        if down >= card.y && down < card.y + card.h { return .Card { group: g, row: card.row } }
+        end = card.y + card.h
+    }
+    if down >= end + 8.0 && down < end + 8.0 + 34.0 { .CardNew { group: g } } else { .Out }
+}
+
+/// Where a link of a cell leads; empty when the value is not one.
+fn grid_link(kind: str, value: str) -> str {
+    let low = std.text.lower(value)
+    if kind == "url" && (low.starts_with("http://") || low.starts_with("https://")) { value.clone() }
+    else if kind == "email" && value.contains("@") { "mailto:$value" }
+    else if kind == "phone" && !value.is_empty() { "tel:$value" }
+    else { "" }
+}
+
+// What the pointer does.
+
+fn State.grid_down(mut s: State, x: f32, y: f32, menu: bool) {
+    let zone = s.zone_at(x, y)
+    s.grid.pop = .None
+    s.grid.panel = .None
+    if menu {
+        let (ox, oy) = s.area_origin()
+        let at = ui.Rect { x: ox + x, y: oy + y, w: 1.0, h: 1.0 }
+        let pop: Option<GridPop> = match zone {
+            .Head { col } | .Edge { col } => .Some(.Column { key: s.grid.sheet.props[col].key.clone() })
+            .Cell { row, .. } | .Open { row } | .More { row } | .Link { row, .. } | .Card { row, .. } => .Some(.RowMenu { row: s.grid.sheet.rows[row].id })
+            _ => .None
+        }
+        if pop is .Some(p) {
+            s.grid.at = at
+            s.grid.pop = .Some(p.clone())
+        }
+        return
+    }
+    let from = match zone {
+        .Edge { col } => s.grid.geo.widths.get_cloned(col) ?? 0.0
+        .Bar => s.sideways()
+        _ => 0.0
+    }
+    // An edge is taken hold of at the width the column has on screen.
+    let from = if zone is .Edge { col } { s.column_width(col) } else { from }
+    s.grid.press = .Some(GridGrab { zone, x, y, to_x: x, to_y: y, from })
+}
+
+priv fn State.column_width(s: State, prop: u64) -> f32 {
+    for c in s.grid_columns() { if c.prop == prop { return c.w } }
+    140.0
+}
+
+/// A pointer that moved less than this since it went down did not mean to drag.
+const SLOP: f32 = 4.0
+
+fn State.grid_move(mut s: State, x: f32, y: f32) {
+    let zone = s.zone_at(x, y)
+    s.grid.hover = zone
+    s.over = !(zone is .Out | .Bar | .Edge { .. })
+    let p = s.grid.press ?? return
+    p.to_x = x
+    p.to_y = y
+    if std.f32.abs(x - p.x) > SLOP || std.f32.abs(y - p.y) > SLOP { p.moved = true }
+    if p.moved {
+        match p.zone {
+            .Edge { col } => s.grid.geo.widths[col] = std.num.clamp(p.from + x - p.x, 70.0, 520.0)
+            .Bar => {
+                let room = s.text_width()
+                s.scroll_grid(p.from + (x - p.x) * s.content_width() / room)
+            }
+            _ => ()
+        }
+        if p.zone is .Edge { col } { s.grid.sheet.props[col].px = s.grid.geo.widths[col].to_u64() }
+    }
+    s.grid.press = .Some(move p)
+}
+
+fn State.grid_up(mut s: State, x: f32, y: f32, mut cmds: ui.Cmds<Msg>) {
+    let p = s.grid.press ?? return
+    s.grid.press = .None
+    let zone = s.zone_at(x, y)
+    let db = s.grid.db
+    if p.moved {
+        match p.zone {
+            .Edge { col } => {
+                s.book.set_width(db, s.grid.sheet.props[col].key, s.grid.geo.widths[col].to_u64())
+                s.touch()
+            }
+            .Head { col } => {
+                if s.drop_column(zone) is .Some(target) && target != col {
+                    let key = s.grid.sheet.props[col].key.clone()
+                    s.book.move_property(db, key, s.grid.sheet.props[target].key, col < target)
+                    s.touch()
+                }
+            }
+            .Card { group, row } => {
+                let to = s.group_at(x)
+                if to is .Some(g) && g != group {
+                    let id = s.grid.sheet.rows[row].id
+                    let key = s.grid.sheet.group.clone()
+                    let value = s.grid.sheet.groups[g].value.clone()
+                    s.set_cell(id, key, value)
+                }
+            }
+            _ => ()
+        }
+        return
+    }
+    if zone != p.zone { return }
+    let (ox, oy) = s.area_origin()
+    let point = ui.Rect { x: ox + x, y: oy + y, w: 1.0, h: 1.0 }
+    match zone {
+        .Head { col } => {
+            let key = s.grid.sheet.props[col].key.clone()
+            let at = s.head_rect(col)
+            s.open_pop(.Column { key }, at, mut cmds)
+        }
+        .Add => s.open_pop(.NewProp { beside: "", after: false }, point, mut cmds)
+        .Cell { row, col } => {
+            let id = s.grid.sheet.rows[row].id
+            let key = s.grid.sheet.props[col].key.clone()
+            s.edit_cell(id, key, mut cmds)
+        }
+        .Open { row } | .Card { row, .. } => s.go(s.grid.sheet.rows[row].id)
+        .Link { row, col } => { s.errands.url = grid_link(s.grid.sheet.props[col].kind, s.grid.sheet.rows[row].values[col]) }
+        .More { row } => s.open_pop(.RowMenu { row: s.grid.sheet.rows[row].id }, point, mut cmds)
+        .Foot { col } => s.open_pop(.Totals { key: s.grid.sheet.props[col].key.clone() }, point, mut cmds)
+        .NewRow => s.on_grid(.NewRow { group: .None }, mut cmds)
+        .CardNew { group } => s.on_grid(.NewRow { group: .Some(s.grid.sheet.groups[group].value.clone()) }, mut cmds)
+        _ => ()
+    }
+}
+
+/// A heading in window points.
+fn State.head_rect(s: State, col: u64) -> ui.Rect {
+    let (x, y) = s.area_origin()
+    let cols = s.grid_columns()
+    let frozen = s.frozen_width(cols)
+    for c in cols {
+        if c.prop == col { return ui.Rect { x: x + c.x - if c.frozen && frozen > 0.0 { 0.0 } else { s.sideways() }, y, w: c.w, h: HEAD_H } }
+    }
+    ui.Rect { x, y, w: 140.0, h: HEAD_H }
+}
+
+/// The column a dragged heading would be dropped on.
+fn State.drop_column(_s: State, zone: GridZone) -> Option<u64> {
+    match zone {
+        .Head { col } | .Edge { col } | .Cell { col, .. } | .Foot { col } => .Some(col)
+        .Link { col, .. } => .Some(col)
+        _ => .None
+    }
+}
+
+/// The board's column under `x`.
+fn State.group_at(s: State, x: f32) -> Option<u64> {
+    let g = ((x + s.sideways()) / (s.board_column() + BOARD_GAP))
+    if g < 0.0 || g.to_u64() >= s.grid.sheet.groups.len() { .None } else { .Some(g.to_u64()) }
+}

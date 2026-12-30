@@ -1,0 +1,43 @@
+namespace surkh
+
+test "emoji are found by the start of every word, and their sign is not a word" {
+    let travel = emoji_groups()[4].clone()
+    let (_, group) = travel
+    assert emoji_matches(group, "bull tra") == ["🚄"]
+    assert emoji_matches(group, "  Mount FUJI ") == ["🗻"]
+    assert emoji_matches(group, "zzzz").is_empty()
+    for (_, g) in emoji_groups() { assert emoji_matches(g, "").len() == g.split("|").len() }
+}
+
+test "crumbs give way in the middle first, then at the front, and never vanish" {
+    assert crumb_widths([100.0, 100.0, 100.0], 400.0) == [100.0, 100.0, 100.0]
+    assert crumb_widths([100.0, 100.0, 100.0], 260.0) == [100.0, 60.0, 100.0]
+    assert crumb_widths([100.0, 100.0, 100.0], 200.0) == [56.0, 44.0, 100.0]
+    assert crumb_widths([100.0, 100.0, 100.0], 10.0) == [44.0, 44.0, 44.0]
+}
+
+test "a title makes a safe file name" {
+    assert file_name(" 1/2: plan ") == "1-2- plan"
+    assert file_name("   ") == "Untitled"
+}
+
+test "a day reads as words, and no time reads as nothing" {
+    assert day_name(1_798_675_200_000) == "31 Dec 2026"
+    assert day_name(0) == ""
+}
+
+test "a notebook that changed on disk is left alone and ours goes beside it" {
+    provide { std.sys.MemFs } {
+        let book = sample_book()
+        assert save_book("/d/x.json", book, 0)
+        let mine = Notebook.at("/d/x.json")
+        book.set_body(2, "mine")
+        assert mine.save(book, 1000) is .Done
+        let other = sample_book()
+        other.set_body(2, "theirs")
+        assert save_book("/d/x.json", other, 2000)
+        book.set_body(2, "mine again")
+        assert mine.save(book, 3000) is .Aside(_)
+        assert Notebook.at("/d/x.json").seen is .Some(kept) && kept.contains("theirs") && !kept.contains("mine again")
+    }
+}

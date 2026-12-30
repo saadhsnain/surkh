@@ -1,0 +1,207 @@
+/// The panel at the right: view settings, layout, properties, group, filter and sort.
+namespace surkh
+
+const PANEL_W: f32 = 330.0
+
+priv fn grid_panel_title(side: GridSide) -> str {
+    match side { .Root => "View settings", .Layout => "Layout", .Visibility => "Property visibility", .Filter => "Filter", .Sort => "Sort", .Group => "Group", .Properties => "Edit properties" }
+}
+
+priv fn grid_go(side: GridSide) -> Msg { .Grid { msg: .Panel { side } } }
+
+/// A line of the panel: an icon, words, a quiet hint at the right and a tick.
+priv fn grid_entry(s: State, key: str, which: Option<kit.Icon>, text: str, hint: str, on: bool, y: f32, danger: bool, move m: Msg, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let w = PANEL_W - 20.0
+    grid_put(mut v, key, grid_at(10.0, y, w, 30.0), ui.Style { radius: 5.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+        let ink = if danger { rgb(c.active) } else { rgb(c.ink) }
+        let left: f32 = if which is .Some(_) { 34.0 } else { 10.0 }
+        let tick: f32 = if on { 24.0 } else { 0.0 }
+        let extra = if hint.is_empty() { 0.0 } else { std.num.min(s.text_px(hint, 12.0, .Body).ceil() + 2.0, 130.0) }
+        kit.label(mut v, text, left, 0.0, w - left - extra - tick - 16.0, 30.0, 13.5, ink, slot(.Body), .Left)
+        if extra > 0.0 { kit.label(mut v, hint, w - extra - tick - 8.0, 0.0, extra, 30.0, 12.0, rgb(c.muted), slot(.Body), .Right) }
+        if which is .Some(i) { kit.icon(mut v, i, 9.0, 7.0, 16.0, if danger { ink } else { rgb(c.soft) }, kit.STROKE) }
+        if on { kit.icon(mut v, .Check, w - 25.0, 7.0, 16.0, rgb(c.ink), kit.STROKE) }
+        grid_click(mut v, w, 30.0, text, m.clone())
+    }
+}
+
+/// A box that shows the choice made and offers the others.
+priv fn grid_dropdown(s: State, key: str, text: str, what: GridPick, rule: u64, x: f32, y: f32, w: f32, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    grid_put(mut v, key, grid_at(x, y, w, 30.0), ui.Style { radius: 6.0, border_w: 1.0, border: .Some(rgb(c.line)), hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+        kit.label(mut v, text, 9.0, 0.0, w - 28.0, 30.0, 13.0, rgb(c.ink), slot(.Body), .Left)
+        kit.icon(mut v, .ChevronDown, w - 19.0, 8.0, 13.0, rgb(c.muted), kit.STROKE)
+        grid_press(mut v, w, 30.0, text) { move r => Msg.Grid { msg: .Show { pop: .Choose { what, rule }, at: r } } }
+    }
+}
+
+priv fn grid_drop(s: State, key: str, name: str, y: f32, move m: Msg, mut v: ui.View<Msg>) {
+    grid_put(mut v, key, grid_at(PANEL_W - 38.0, y + 1.0, 28.0, 28.0), ui.Style { radius: 5.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+        kit.icon(mut v, .X, 6.5, 6.5, 15.0, rgb(s.look.color.muted), kit.STROKE)
+        grid_click(mut v, 28.0, 28.0, name, m.clone())
+    }
+}
+
+priv fn grid_prop_name(s: State, key: str) -> str { match s.prop(key) { .Some(p) => p.name.clone(), .None => "" } }
+
+priv fn grid_panel_height(s: State, side: GridSide) -> f32 {
+    let props = s.grid.sheet.props.len().to_f32()
+    match side {
+        .Root => 320.0
+        .Layout => 70.0
+        .Visibility => 34.0 + props * 30.0
+        .Properties => 40.0 + props * 30.0
+        .Group => 30.0 + props * 30.0
+        .Filter => 44.0 + s.grid.sheet.filters.len().to_f32() * 82.0
+        .Sort => 44.0 + s.grid.sheet.sorts.len().to_f32() * 44.0
+    }
+}
+
+fn draw_panel(s: State, side: GridSide, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let top = s.look.space.bar
+    let h = std.num.max(s.height - top, 0.0)
+    let x = std.num.max(s.width - PANEL_W, 0.0)
+    let veil = v.style(ui.Style { overlay: true })
+    v.col("gridpanel", ui.Box { h: .Fill, pad: ui.Insets { left: x, top }, style: veil }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Grid { msg: .Close })
+        let ground = v.style(ui.Style { bg: .Some(rgb(c.surface)), border_w: 1.0, border: .Some(rgb(c.line)), shadow_blur: 18.0, shadow_dy: 0.0, shadow_alpha: if s.look.dark { 0.33 } else { 0.12 }, clip_children: true })
+        v.stack("box", ui.Box { w: .Fixed(PANEL_W), h: .Fixed(h), style: ground }) { mut v =>
+            let title_x: f32 = if side == .Root { 14.0 } else { 42.0 }
+            kit.label(mut v, grid_panel_title(side), title_x, 10.0, 220.0, 28.0, 14.0, rgb(c.ink), slot(.Bold), .Left)
+            if side != .Root {
+                grid_put(mut v, "back", grid_at(10.0, 10.0, 28.0, 28.0), ui.Style { radius: 5.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+                    kit.icon(mut v, .ArrowLeft, 6.0, 6.0, 16.0, rgb(c.soft), kit.STROKE)
+                    grid_click(mut v, 28.0, 28.0, "Back", grid_go(.Root))
+                }
+            }
+            grid_put(mut v, "shut", grid_at(PANEL_W - 38.0, 10.0, 28.0, 28.0), ui.Style { radius: 5.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+                kit.icon(mut v, .X, 6.0, 6.0, 16.0, rgb(c.soft), kit.STROKE)
+                grid_click(mut v, 28.0, 28.0, "Close", .Grid { msg: .Close })
+            }
+            v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets { top: 46.0 } }) { mut v =>
+                let tall = std.num.max(grid_panel_height(s, side) + 20.0, h - 48.0)
+                v.stack("lines", ui.Box { h: .Fixed(tall) }) { mut v => grid_panel_body(s, side, mut v) }
+            }
+        }
+        v.on_input() { move e => match e.kind { .Down { .. } => .Take, _ => .Pass } }
+    }
+    v.on_click(.Grid { msg: .Close })
+}
+
+priv fn grid_panel_body(s: State, side: GridSide, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let sheet_board = s.grid.sheet.board
+    let n = s.grid.sheet.props.len()
+    match side {
+        .Root => {
+            grid_put(mut v, "name", grid_at(10.0, 0.0, PANEL_W - 20.0, 32.0), ui.Style {}) { mut v =>
+                kit.field(mut v, "v", "View name", s.grid.typed, .Fill, 32.0, true, kit_look(s.look), kit.FieldKeys { escape: .Some(.Grid { msg: .Close }) }) { move text => Msg.Grid { msg: .Typed { text } } }
+            }
+            let shown: u64 = 0
+            for p in s.grid.sheet.props { if !p.hidden { shown += 1 } }
+            let sorted = std.text.join([grid_prop_name(s, o.key) for o in s.grid.sheet.sorts], ", ")
+            let grouped = if s.grid.sheet.group.is_empty() { "None" } else { grid_prop_name(s, s.grid.sheet.group) }
+            let rules = if s.grid.sheet.filters.is_empty() { "" } else { "${s.grid.sheet.filters.len()}" }
+            grid_entry(s, "layout", .Some(if sheet_board { .Columns3 } else { .Table2 }), "Layout", if sheet_board { "Board" } else { "Table" }, false, 42.0, false, grid_go(.Layout), mut v)
+            grid_entry(s, "vis", .Some(.Eye), "Property visibility", "$shown", false, 72.0, false, grid_go(.Visibility), mut v)
+            grid_entry(s, "filter", .Some(.ListFilter), "Filter", rules, false, 102.0, false, grid_go(.Filter), mut v)
+            grid_entry(s, "sort", .Some(.ArrowUpDown), "Sort", sorted, false, 132.0, false, grid_go(.Sort), mut v)
+            grid_entry(s, "group", .Some(.Rows3), "Group", grouped, false, 162.0, false, grid_go(.Group), mut v)
+            grid_put(mut v, "rule", grid_at(10.0, 198.0, PANEL_W - 20.0, 1.0), ui.Style {}) { mut v => grid_fill(grid_at(0.0, 0.0, PANEL_W - 20.0, 1.0), rgb(c.line), 0.0, mut v) }
+            grid_entry(s, "props", .Some(.List), "Edit properties", "$n", false, 204.0, false, grid_go(.Properties), mut v)
+            grid_entry(s, "copy", .Some(.Copy), "Duplicate view", "", false, 234.0, false, .Grid { msg: .Do { act: .CopyView } }, mut v)
+            if s.grid.sheet.views.len() > 1 { grid_entry(s, "delete", .Some(.Trash2), "Delete view", "", false, 264.0, true, .Grid { msg: .Do { act: .DeleteView } }, mut v) }
+        }
+        .Layout => {
+            grid_entry(s, "table", .Some(.Table2), "Table", "", !sheet_board, 0.0, false, .Grid { msg: .Do { act: .Layout { board: false } } }, mut v)
+            grid_entry(s, "board", .Some(.Columns3), "Board", "", sheet_board, 30.0, false, .Grid { msg: .Do { act: .Layout { board: true } } }, mut v)
+        }
+        .Group => {
+            let y: f32 = 0.0
+            if !sheet_board {
+                grid_entry(s, "none", .None, "None", "", s.grid.sheet.group.is_empty(), y, false, .Grid { msg: .Do { act: .Group { key: s.grid.sheet.group.clone() } } }, mut v)
+                y += 30.0
+            }
+            for i in 0..n {
+                let p = s.grid.sheet.props.get_view(i) ?? continue
+                if !core.groupable(p.kind) { continue }
+                let on = s.grid.sheet.group == p.key
+                // Choosing the group that is in use keeps it.
+                let m: Msg = if on { grid_go(.Group) } else { .Grid { msg: .Do { act: .Group { key: p.key.clone() } } } }
+                grid_entry(s, "g$i", .Some(grid_kind_icon(p.kind)), p.name, "", on, y, false, m, mut v)
+                y += 30.0
+            }
+        }
+        .Visibility => {
+            grid_put(mut v, "show", grid_at(PANEL_W - 180.0, 0.0, 80.0, 30.0), ui.Style {}) { mut v => kit.text_button(mut v, "s", .None, "Show all", kit_look(s.look), .Grid { msg: .Do { act: .ShowAll { on: true } } }) }
+            grid_put(mut v, "hide", grid_at(PANEL_W - 92.0, 0.0, 80.0, 30.0), ui.Style {}) { mut v => kit.text_button(mut v, "h", .None, "Hide all", kit_look(s.look), .Grid { msg: .Do { act: .ShowAll { on: false } } }) }
+            for i in 0..n {
+                let p = s.grid.sheet.props.get_view(i) ?? continue
+                let y = 34.0 + i.to_f32() * 30.0
+                grid_put(mut v, "p$i", grid_at(10.0, y, PANEL_W - 20.0, 30.0), ui.Style { radius: 5.0 }) { mut v =>
+                    let ink = rgb(if p.hidden { c.muted } else { c.ink })
+                    kit.label(mut v, p.name, 34.0, 0.0, PANEL_W - 100.0, 30.0, 13.5, ink, slot(.Body), .Left)
+                    kit.icon(mut v, grid_kind_icon(p.kind), 9.0, 7.0, 16.0, rgb(c.soft), kit.STROKE)
+                    // The title is always shown.
+                    if p.kind != "title" {
+                        grid_put(mut v, "eye", grid_at(PANEL_W - 50.0, 1.0, 28.0, 28.0), ui.Style { radius: 5.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+                            kit.icon(mut v, if p.hidden { .EyeOff } else { .Eye }, 6.0, 6.0, 16.0, ink, kit.STROKE)
+                            grid_click(mut v, 28.0, 28.0, if p.hidden { "Show ${p.name}" } else { "Hide ${p.name}" }, .Grid { msg: .Do { act: .Hide { key: p.key.clone() } } })
+                        }
+                    }
+                }
+            }
+        }
+        .Properties => {
+            for i in 0..n {
+                let p = s.grid.sheet.props.get_view(i) ?? continue
+                let y = i.to_f32() * 30.0
+                grid_put(mut v, "p$i", grid_at(10.0, y, PANEL_W - 20.0, 30.0), ui.Style { radius: 5.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+                    kit.label(mut v, p.name, 34.0, 0.0, PANEL_W - 160.0, 30.0, 13.5, rgb(c.ink), slot(.Body), .Left)
+                    kit.label(mut v, core.kind_label(p.kind), PANEL_W - 130.0, 0.0, 100.0, 30.0, 12.0, rgb(c.muted), slot(.Body), .Right)
+                    kit.icon(mut v, grid_kind_icon(p.kind), 9.0, 7.0, 16.0, rgb(c.soft), kit.STROKE)
+                    let key = p.key.clone()
+                    grid_press(mut v, PANEL_W - 20.0, 30.0, p.name) { move r => Msg.Grid { msg: .Show { pop: .Column { key: key.clone() }, at: r } } }
+                }
+            }
+            grid_entry(s, "new", .Some(.Plus), "New property", "", false, n.to_f32() * 30.0 + 4.0, false, .Grid { msg: .Show { pop: .NewProp { beside: "", after: false }, at: ui.Rect { x: s.width - PANEL_W, y: s.look.space.bar + 40.0, w: 1.0, h: 1.0 } } }, mut v)
+        }
+        .Filter => {
+            let count = s.grid.sheet.filters.len()
+            for i in 0..count {
+                let f = s.grid.sheet.filters.get_view(i) ?? continue
+                let p = s.prop(f.key) ?? continue
+                let y = i.to_f32() * 82.0
+                let words = f.op.clone()
+                for (op, w) in core.operators(p.kind) { if op == f.op { words = w.clone() } }
+                grid_dropdown(s, "k$i", p.name, .FilterKey, i, 10.0, y, 130.0, mut v)
+                grid_dropdown(s, "o$i", words, .FilterOp, i, 146.0, y, 140.0, mut v)
+                grid_drop(s, "x$i", "Remove filter", y, .Grid { msg: .Do { act: .DropRule { at: i } } }, mut v)
+                if core.needs_value(f.op) {
+                    if core.has_options(p.kind) {
+                        grid_dropdown(s, "v$i", if f.value.is_empty() { "Choose…" } else { f.value.clone() }, .FilterValue, i, 10.0, y + 36.0, 276.0, mut v)
+                    } else {
+                        grid_put(mut v, "v$i", grid_at(10.0, y + 36.0, 276.0, 30.0), ui.Style {}) { mut v =>
+                            kit.field(mut v, "f", if p.kind == "date" { "YYYY-MM-DD" } else { "Value" }, f.value, .Fill, 30.0, true, kit_look(s.look), kit.FieldKeys { escape: .Some(.Grid { msg: .Close }) }) { move text => Msg.Grid { msg: .ValueTyped { at: i, text } } }
+                        }
+                    }
+                }
+                grid_put(mut v, "line$i", grid_at(10.0, y + 74.0, PANEL_W - 20.0, 1.0), ui.Style {}) { mut v => grid_fill(grid_at(0.0, 0.0, PANEL_W - 20.0, 1.0), rgb(c.line), 0.0, mut v) }
+            }
+            grid_entry(s, "add", .Some(.Plus), "Add filter", "", false, count.to_f32() * 82.0 + 4.0, false, .Grid { msg: .Do { act: .AddRule } }, mut v)
+        }
+        .Sort => {
+            let count = s.grid.sheet.sorts.len()
+            for i in 0..count {
+                let o = s.grid.sheet.sorts.get_view(i) ?? continue
+                let y = i.to_f32() * 44.0
+                grid_dropdown(s, "k$i", grid_prop_name(s, o.key), .SortKey, i, 10.0, y, 140.0, mut v)
+                grid_dropdown(s, "d$i", if o.desc { "Descending" } else { "Ascending" }, .SortDir, i, 156.0, y, 130.0, mut v)
+                grid_drop(s, "x$i", "Remove sort", y, .Grid { msg: .Do { act: .DropSort { at: i } } }, mut v)
+            }
+            if count < n { grid_entry(s, "add", .Some(.Plus), "Add sort", "", false, count.to_f32() * 44.0 + 4.0, false, .Grid { msg: .Do { act: .AddSort } }, mut v) }
+        }
+    }
+}

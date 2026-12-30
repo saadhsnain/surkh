@@ -1,0 +1,61 @@
+/// The command line: `surkh [--sample | --file PATH] [--page ID] [--theme light|dark] [--size WxH] [--shot PATH]
+/// [--play SCRIPT]`. With `--shot` or `--play` no window opens.
+namespace surkh
+
+/// Without a size, `w` and `h` are 0.
+@derive(Eq, Show)
+pub struct Args { sample: bool = false, file: str = "", page: u64 = 0, dark: Option<bool> = .None, w: f32 = 0.0, h: f32 = 0.0, shot: str = "", play: str = "" }
+
+priv fn number(text: str) -> u64 {
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+priv fn side(text: str) -> Option<f32> {
+    let n = number(text)
+    if n < 100 || n > 4096 { .None } else { .Some(n.to_f32()) }
+}
+
+/// Reads the options, or says what is wrong with them. `args` does not hold the program's name.
+pub fn read_args(args: Vec<str>) -> Result<Args, str> {
+    let out = Args {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        // What macOS adds when the Finder starts an app.
+        if name.starts_with("-psn_") {
+            i += 1
+            continue
+        }
+        if name == "--sample" {
+            out.sample = true
+            i += 1
+            continue
+        }
+        if name != "--file" && name != "--page" && name != "--theme" && name != "--size" && name != "--shot" && name != "--play" { return .Err("unknown option $name") }
+        let .Some(value) = args.get_cloned(i + 1) else { return .Err("$name needs a value") }
+        match name {
+            "--file" => { out.file = value }
+            "--shot" => { out.shot = value }
+            "--play" => { out.play = value }
+            "--page" => {
+                out.page = number(value)
+                if out.page == 0 { return .Err("--page needs a page's number") }
+            }
+            "--theme" => {
+                if value != "light" && value != "dark" { return .Err("--theme is light or dark") }
+                out.dark = .Some(value == "dark")
+            }
+            _ => {
+                let parts = value.split("x")
+                if parts.len() != 2 { return .Err("--size needs a value such as 1180x780") }
+                let .Some(w) = side(parts[0]) else { return .Err("--size takes sides from 100 to 4096") }
+                let .Some(h) = side(parts[1]) else { return .Err("--size takes sides from 100 to 4096") }
+                out.w = w
+                out.h = h
+            }
+        }
+        i += 2
+    }
+    if out.sample && !out.file.is_empty() { return .Err("--sample and --file exclude each other") }
+    .Ok(out)
+}

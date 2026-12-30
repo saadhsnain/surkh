@@ -1,0 +1,92 @@
+namespace surkh
+
+test "a workspace is read, and anything else is refused" {
+    assert parse_book(sample_json()) is .Some(_)
+    assert parse_book("") is .None && parse_book("[1]") is .None && parse_book("{\"pages\":") is .None
+}
+
+test "the sample opens on the trip through Pakistan and is never written" {
+    provide { std.sys.MemFs, NoVariables } {
+        match open_book(true, "") {
+            .Ok((book, path)) => assert path == "" && book.title(book.current) == "Pakistan trip"
+            .Err(_) => assert false
+        }
+    }
+}
+
+layer NoVariables: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+test "a day is named from its milliseconds" {
+    assert day_of(0) == "1970-01-01"
+    assert day_of(951_782_400_000) == "2000-02-29"
+    assert day_of(1_798_675_200_000) == "2026-12-31"
+}
+
+test "saving keeps the day's first state beside the file" {
+    provide { std.sys.MemFs } {
+        let book = sample_book()
+        assert save_book("/d/x.json", book, 0)
+        book.set_body(2, "changed")
+        assert save_book("/d/x.json", book, 1000)
+        book.set_body(2, "again")
+        assert save_book("/d/x.json", book, 2000)
+        let kept = try { std.sys.Fs.read_text("/d/x.json.1970-01-01.backup")? } catch { std.sys.IoError { .. } => "unreadable", std.Malformed { .. } => "unreadable" }
+        assert kept != "unreadable" && !kept.contains("again") && !kept.contains("changed")
+    }
+}
+
+layer Home: std.sys.Env {
+    fn var(name: str) -> Option<str> { if name == "HOME" { .Some("/h") } else { .None } }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "unreadable", std.Malformed { .. } => "unreadable" } }
+
+priv fn write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+const OWN: str = "/h/Library/Application Support/Surkh/notebook.json"
+
+test "a first start writes the sample" {
+    provide { std.sys.MemFs, Home } {
+        assert open_book(false, "") is .Ok(_)
+        assert read(OWN).contains("Pakistan trip")
+    }
+}
+
+test "a later start keeps the notebook that is there" {
+    provide { std.sys.MemFs, Home } {
+        let mine = "{\"pages\":[{\"id\":1,\"title\":\"Mine\"}],\"current\":1}"
+        assert write(OWN, mine)
+        assert open_book(false, "") is .Ok(_)
+        assert read(OWN) == mine
+    }
+}
+
+test "a damaged notebook stops the start and keeps its bytes" {
+    provide { std.sys.MemFs, Home } {
+        for broken in ["{\"pages\":[", "{\"other\":1}", ""] {
+            assert write(OWN, broken)
+            assert open_book(false, "") is .Err(_)
+            assert read(OWN) == broken
+        }
+    }
+}

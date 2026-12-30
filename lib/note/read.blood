@@ -1,0 +1,558 @@
+/// Reads a note line by line: every line is a block of its own, except inside code, tables, formulas and HTML. An edit
+/// only asks for the lines around it to be read again.
+namespace note
+
+priv fn first_of(s: str, what: str) -> Option<u64> { try { .Some(s.find(what)?) } catch { std.NotFound { .. } => .None } }
+
+/// A list item that is open: how far its sign and its words are indented.
+@derive(Copy)
+priv struct Item { indent: u64, words: u64, n: u64, ordered: bool }
+
+priv struct Reader {
+    blocks: Vec<Block> = []
+    groups: Vec<Group> = []
+    /// The quotes and callouts that are open, outermost first, and the lists inside each level.
+    within: Vec<u64> = []
+    lists: Vec<Vec<Item>> = []
+}
+
+priv fn Reader.innermost(r: Reader) -> Option<u64> {
+    if r.within.is_empty() { .None } else { .Some(r.within[r.within.len() - 1]) }
+}
+
+/// How many lists the open quote itself is in.
+priv fn Reader.outer_depth(r: Reader) -> u64 {
+    match r.innermost() { .Some(g) => r.groups[g].depth, .None => 0 }
+}
+
+priv fn Reader.items(mut r: Reader) -> u64 {
+    while r.lists.len() <= r.within.len() { r.lists.push([]) }
+    r.within.len()
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn skip_blank(line: view str, at: u64) -> u64 {
+    let i = at
+    while i < line.len() && is_blank(line.byte(i)) { i += 1 }
+    i
+}
+
+/// Where the next quote sign ends, if the line has one at `at`. A lone `>` only counts inside a quote.
+priv fn quote_sign(line: view str, at: u64, inside: bool) -> Option<u64> {
+    let i = at
+    while i < line.len() && i < at + 3 && line.byte(i) == ' ' { i += 1 }
+    if i >= line.len() || line.byte(i) != '>' { return .None }
+    if i + 1 == line.len() { return if inside { .Some(i + 1) } else { .None } }
+    .Some(if line.byte(i + 1) == ' ' { i + 2 } else { i + 1 })
+}
+
+/// How many quote signs a line starts with, at most `most`, and where its words begin.
+priv fn quotes(line: view str, most: u64, inside: u64) -> (u64, u64) {
+    let (n, at) = (0u64, 0u64)
+    while n < most && quote_sign(line, at, n < inside) is .Some(next) {
+        n += 1
+        at = next
+    }
+    (n, at)
+}
+
+/// The list sign at `at`: where the words start, whether it counts, and the number.
+priv fn list_sign(line: view str, at: u64) -> Option<(u64, bool, u64)> {
+    if at >= line.len() { return .None }
+    let c = line.byte(at)
+    if (c == '-' || c == '*' || c == '+') && at + 1 < line.len() && is_blank(line.byte(at + 1)) { return .Some((at + 2, false, 0)) }
+    let j = at
+    let n: u64 = 0
+    while j < line.len() && j < at + 9 && std.text.is_ascii_digit(line.byte(j)) {
+        n = n * 10 + (line.byte(j) - '0').to_u64()
+        j += 1
+    }
+    if j == at || j + 1 >= line.len() || (line.byte(j) != '.' && line.byte(j) != ')') || !is_blank(line.byte(j + 1)) { return .None }
+    .Some((j + 2, true, n))
+}
+
+/// A task's box at `at`: whether it is ticked and where the words start.
+priv fn task_box(line: view str, at: u64) -> Option<(bool, u64)> {
+    if at + 3 > line.len() || line.byte(at) != '[' || line.byte(at + 2) != ']' { return .None }
+    let c = line.byte(at + 1)
+    if c != ' ' && c != 'x' && c != 'X' { return .None }
+    if at + 3 == line.len() { return .Some((c != ' ', at + 3)) }
+    if !is_blank(line.byte(at + 3)) { return .None }
+    .Some((c != ' ', at + 4))
+}
+
+/// `## `: the level and where the words start.
+priv fn heading_sign(line: view str, at: u64) -> Option<(u64, u64)> {
+    let j = at
+    while j < line.len() && line.byte(j) == '#' { j += 1 }
+    let n = j - at
+    if n == 0 || n > 6 || j >= line.len() || !is_blank(line.byte(j)) { return .None }
+    .Some((n, j + 1))
+}
+
+/// How many back ticks or tildes open a fence, and which.
+priv fn fence_of(words: view str) -> Option<(u8, u64)> {
+    if words.len() < 3 { return .None }
+    let c = words.byte(0)
+    if c != '`' && c != '~' { return .None }
+    let n: u64 = 0
+    while n < words.len() && words.byte(n) == c { n += 1 }
+    if n < 3 || (c == '`' && words[n..].contains("`")) { return .None }
+    .Some((c, n))
+}
+
+priv fn closes_fence(words: view str, c: u8, n: u64) -> bool {
+    let t = words.trim_view()
+    if t.len() < n { return false }
+    for i in 0..t.len() { if t.byte(i) != c { return false } }
+    true
+}
+
+priv fn is_rule(words: view str) -> bool {
+    let t = words.trim_view()
+    if t.len() < 3 { return false }
+    let c = t.byte(0)
+    if c != '-' && c != '*' && c != '_' { return false }
+    let n: u64 = 0
+    for i in 0..t.len() {
+        if t.byte(i) == c { n += 1 } else if t.byte(i) != ' ' { return false }
+    }
+    n >= 3
+}
+
+priv const TAGS: [str; 26] = ["address", "article", "aside", "blockquote", "details", "dialog", "div", "dl", "figure", "footer", "form", "h1", "h2", "h3", "header", "hr", "iframe", "nav", "ol", "p", "pre", "script", "section", "style", "table", "ul"]
+
+/// A line that begins a piece of HTML, which lasts to the next empty line.
+priv fn opens_html(words: view str) -> bool {
+    if words.len() < 2 || words.byte(0) != '<' { return false }
+    if words.starts_with("<!--") || words.starts_with("<summary") { return true }
+    let i: u64 = if words.byte(1) == '/' { 2 } else { 1 }
+    let j = i
+    while j < words.len() && std.text.is_ascii_alnum(words.byte(j)) { j += 1 }
+    if j < words.len() && words.byte(j) != '>' && words.byte(j) != ' ' && words.byte(j) != '/' { return false }
+    let name = std.text.lower(words[i..j].clone())
+    for t in TAGS { if t == name { return true } }
+    false
+}
+
+/// The `|---|:--:|` line under a table's head.
+priv fn aligns_of(words: view str) -> Option<Vec<Align>> {
+    let t = words.trim_view()
+    if !t.contains("-") || !t.contains("|") { return .None }
+    for i in 0..t.len() { let c = t.byte(i)
+        if c != '|' && c != '-' && c != ':' && c != ' ' && c != '\t' { return .None }
+    }
+    let out: Vec<Align> = []
+    for (a, z) in cells_of(t, 0, t.len()) {
+        if a == z { return .None }
+        let (left, right) = (t.byte(a) == ':', t.byte(z - 1) == ':')
+        out.push(if right && left { .Center } else if right { .Right } else { .Left })
+    }
+    .Some(out)
+}
+
+/// The cells of a table line, without the bars and the spaces around them.
+pub fn cells_of(line: view str, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let (a, z) = (skip_blank(line, from), to)
+    while z > a && is_blank(line.byte(z - 1)) { z -= 1 }
+    if a < z && line.byte(a) == '|' { a += 1 }
+    if z > a && line.byte(z - 1) == '|' && !(z >= 2 && line.byte(z - 2) == '\\') { z -= 1 }
+    let out: Vec<(u64, u64)> = []
+    let start = a
+    let i = a
+    loop {
+        if i >= z || line.byte(i) == '|' {
+            let (x, y) = (skip_blank(line, start), std.num.min(i, z))
+            while y > x && is_blank(line.byte(y - 1)) { y -= 1 }
+            out.push((std.num.min(x, y), y))
+            if i >= z { break }
+            start = i + 1
+        }
+        i += if line.byte(i) == '\\' { 2 } else { 1 }
+    }
+    out
+}
+
+/// Fills a code block with its lines and remembers where their letters stand. Tabs are shown as four spaces.
+priv fn code_of(src: view str, lines: Vec<(u64, u64)>, base: u64, empty: u64) -> (Text, Vec<u32>) {
+    let out = std.bytes.Bytes.new()
+    let map: Vec<u32> = []
+    let last = empty
+    for k in 0..lines.len() {
+        let (from, to) = lines[k]
+        if k > 0 {
+            out.push_byte('\n')
+            map.push((last - base).to_u32())
+        }
+        for i in from..to {
+            let c = src.byte(i)
+            if c == '\t' {
+                for _ in 0..4 {
+                    out.push_byte(' ')
+                    map.push((i - base).to_u32())
+                }
+            } else {
+                out.push_byte(c)
+                map.push((i - base).to_u32())
+            }
+        }
+        last = to
+    }
+    map.push((last - base).to_u32())
+    (Text { plain: std.text.from_utf8_lossy(out.view_of()) }, move map)
+}
+
+priv fn Reader.block(r: Reader, kind: Kind, start: u64, end: u64) -> Block {
+    Block { kind, start, end, depth: r.outer_depth(), quote: r.within.len(), group: r.innermost(), groups_before: r.groups.len() }
+}
+
+/// Reads the block that starts with the line at `at`, and returns where the next line starts. `.None` after the last.
+priv fn Reader.read_block(mut r: Reader, src: view str, at: u64) -> Option<u64> {
+    let (start, end) = line_around(src, at)
+    let after = next_line(src, at)
+    let next: Option<u64> = if after > end && src.byte(after - 1) == '\n' { .Some(after) } else { .None }
+    let from = if start == 0 && src.starts_with("\u{feff}") { 3 } else { start }
+    let line = src[from..end].clone()
+    let groups_before = r.groups.len()
+    // Quote signs. A deeper level opens a quote, a shallower one closes some.
+    let (levels, q) = quotes(line, 99, r.within.len())
+    if levels < r.within.len() {
+        r.within.truncate(levels)
+        r.lists.truncate(levels + 1)
+    }
+    let fresh = levels > r.within.len()
+    while r.within.len() < levels {
+        let _ = r.items()
+        let indent = skip_blank(line, 0)
+        let deep = r.lists[r.within.len()].filter({ i => i.words <= indent }).len()
+        r.groups.push(Group { kind: .Quote, parent: r.innermost(), depth: r.outer_depth() + deep })
+        r.within.push(r.groups.len() - 1)
+    }
+    let level = r.items()
+    // A quote that is not indented under an item ends the list before it.
+    if levels > 0 && skip_blank(line, 0) == 0 { r.lists[0] = [] }
+    let words = skip_blank(line, q)
+    let rest = line[words..].clone()
+    let indent = words - q
+    let lead = (from - start) + q
+    if fresh && rest.starts_with("[!") && callout_head(rest) is .Some((style, folds, open, title)) {
+        let g = r.within[r.within.len() - 1]
+        r.groups[g].kind = .Callout { style: style.clone(), folds, open }
+        let b = r.block(.Title, start, end)
+        b.groups_before = groups_before
+        let shut = words + title
+        let w = skip_blank(line, shut)
+        b.lead = (from - start + w).to_u32()
+        let (t, map) = read_inline(line, w, line.len(), 0)
+        let shift = (from - start).to_u32()
+        b.map = [m + shift for m in map]
+        b.text = if t.plain.is_empty() { Text { plain: title_of(style) } } else { t }
+        if map.len() == 1 { b.map = [(end - start).to_u32() for _ in 0..=b.text.plain.len()] }
+        r.blocks.push(move b)
+        return next
+    }
+    let shift = (from - start).to_u32()
+    // Code and formulas reach to their closing line.
+    let fence = fence_of(rest)
+    let math = rest.starts_with("$$$$") && (rest.trim_view().len() == 2 || (rest.trim_view().len() > 4 && rest.trim_view().ends_with("$$$$")))
+    if fence is .Some(_) || math {
+        let b = r.block(.Code, start, end)
+        b.groups_before = groups_before
+        b.lead = (lead).to_u32()
+        let body: Vec<(u64, u64)> = []
+        let empty = end
+        let resume = next
+        if math && rest.trim_view().len() > 2 {
+            let a = from + words + 2
+            let z = from + words + rest.trim_view().len() - 2
+            body.push((a, z))
+            b.info = "math"
+        } else {
+            let (mark, n) = fence ?? ('$', 2u64)
+            if math { b.info = "math" } else { b.info = rest[n..].trim().split(" ")[0].clone() }
+            while resume is .Some(p) {
+                let (a, z) = line_around(src, p)
+                let row = src[a..z].clone()
+                let (depth, rq) = quotes(row, levels, levels)
+                if depth < levels { break }
+                let w = skip_blank(row, rq)
+                let after_row = next_line(src, p)
+                resume = if after_row > z && src.byte(after_row - 1) == '\n' { .Some(after_row) } else { .None }
+                b.end = z
+                if (math && row[w..].trim_view() == "$$$$") || (!math && closes_fence(row[w..], mark, n)) { break }
+                // As much indentation as the fence had is not part of the code.
+                body.push((a + std.num.min(w, rq + indent), z))
+                empty = z
+            }
+        }
+        let (text, map) = code_of(src, body, start, if body.is_empty() { end } else { empty })
+        b.text = text
+        b.map = move map
+        if !math { colour_code(mut b.text, b.info) }
+        if indent == 0 { r.lists[level] = [] }
+        b.depth += r.lists[level].filter({ i => i.words <= indent }).len()
+        r.blocks.push(move b)
+        return resume
+    }
+    // A table: a head, the line of dashes, then rows.
+    if rest.contains("|") && next is .Some(p) {
+        let (a, z) = line_around(src, p)
+        let under = src[a..z].clone()
+        let (depth, uq) = quotes(under, levels, levels)
+        if depth == levels && aligns_of(under[uq..]) is .Some(aligns) && cells_of(line, words, line.len()).len() == aligns.len() {
+            let cols = aligns.len()
+            let b = r.block(.Table { cols }, start, z)
+            b.groups_before = groups_before
+            b.lead = (lead).to_u32()
+            b.aligns = aligns.clone()
+            let rows: Vec<(u64, u64, u64)> = [(from, end, words)]
+            let resume = next_line(src, p)
+            let more: Option<u64> = if resume > z && src.byte(resume - 1) == '\n' { .Some(resume) } else { .None }
+            while more is .Some(at_row) {
+                let (ra, rz) = line_around(src, at_row)
+                let row = src[ra..rz].clone()
+                let (rd, rq) = quotes(row, levels, levels)
+                if rd < levels || !row[rq..].contains("|") { break }
+                rows.push((ra, rz, skip_blank(row, rq)))
+                b.end = rz
+                let following = next_line(src, at_row)
+                more = if following > rz && src.byte(following - 1) == '\n' { .Some(following) } else { .None }
+            }
+            for (ra, rz, rw) in rows {
+                let row = src[ra..rz].clone()
+                let spans = cells_of(row, rw, row.len())
+                for c in 0..cols {
+                    let (x, y) = spans.get_cloned(c) ?? (row.len(), row.len())
+                    let (text, map) = read_inline(row, x, y, 0)
+                    let off = (ra - start).to_u32()
+                    b.cells.push(text)
+                    b.cell_maps.push([m + off for m in map])
+                }
+            }
+            b.map = [b.lead, (b.end - start).to_u32()]
+            if indent == 0 { r.lists[level] = [] }
+            b.depth += r.lists[level].filter({ i => i.words <= indent }).len()
+            r.blocks.push(move b)
+            return more
+        }
+    }
+    if opens_html(rest) {
+        let b = r.block(.Html, start, end)
+        b.groups_before = groups_before
+        b.lead = (lead).to_u32()
+        let body: Vec<(u64, u64)> = [(from + q, end)]
+        let resume = next
+        while resume is .Some(p) {
+            let (a, z) = line_around(src, p)
+            let row = src[a..z].clone()
+            let (rd, rq) = quotes(row, levels, levels)
+            if rd < levels || row[rq..].trim_view().is_empty() { break }
+            body.push((a + rq, z))
+            b.end = z
+            let following = next_line(src, p)
+            resume = if following > z && src.byte(following - 1) == '\n' { .Some(following) } else { .None }
+        }
+        let (text, map) = code_of(src, body, start, end)
+        b.text = text
+        b.map = move map
+        r.lists[level] = []
+        r.blocks.push(move b)
+        return resume
+    }
+    let b = r.block(.Para, start, end)
+    b.groups_before = groups_before
+    let at_words = words
+    if is_rule(rest) {
+        b.kind = .Rule
+        b.lead = (from - start + line.len()).to_u32()
+        b.map = [b.lead]
+        if indent == 0 { r.lists[level] = [] }
+        r.blocks.push(move b)
+        return next
+    }
+    let listed = list_sign(line, words)
+    if listed is .Some((after_sign, ordered, n)) {
+        while !r.lists[level].is_empty() && r.lists[level][r.lists[level].len() - 1].indent > indent { r.lists[level].truncate(r.lists[level].len() - 1) }
+        let sibling: Option<Item> = .None
+        if !r.lists[level].is_empty() && r.lists[level][r.lists[level].len() - 1].indent == indent {
+            sibling = .Some(r.lists[level][r.lists[level].len() - 1])
+            r.lists[level].truncate(r.lists[level].len() - 1)
+        }
+        // A numbered list counts on from its first number.
+        let number = match sibling { .Some(s) if s.ordered && ordered => s.n + 1, _ => n }
+        r.lists[level].push(Item { indent, words: after_sign - q, n: number, ordered })
+        b.marker = if ordered { .Number { n: number } } else { .Bullet }
+        at_words = after_sign
+        if task_box(line, after_sign) is .Some((done, w)) {
+            b.marker = .Task { done }
+            at_words = w
+        }
+        b.depth += r.lists[level].len()
+    } else if rest.is_empty() {
+        // An empty line keeps its spaces, so that what is typed shows.
+        at_words = q
+    } else if indent > 0 && !r.lists[level].is_empty() {
+        let deep = r.lists[level].filter({ i => i.words <= indent }).len()
+        b.depth += deep
+        at_words = if deep > 0 { words } else { q }
+    } else {
+        r.lists[level] = []
+        // Spaces in front of a paragraph are shown; in front of a heading they are a part of its sign.
+        at_words = if heading_sign(line, words) is .Some(_) { words } else { q }
+    }
+    if heading_sign(line, at_words) is .Some((deep, w)) {
+        b.kind = .Heading { level: deep }
+        at_words = w
+    }
+    b.lead = (from - start + at_words).to_u32()
+    let trimmed = line[at_words..].trim()
+    if b.marker is .None && b.kind is .Para && trimmed.starts_with("!") && picture(trimmed) is .Some((target, label, info)) {
+        b.kind = .Embed
+        b.target = target.clone()
+        b.info = info
+        let shown = if label.is_empty() { target.clone() } else { label }
+        b.map = [(end - start).to_u32() for _ in 0..=shown.len()]
+        b.text = Text { plain: shown.clone(), marks: [Inline { start: 0, end: shown.len(), link: .Note { target } }] }
+    } else {
+        let stop = line.len()
+        // A backslash at the end only says that the line ends here.
+        if stop > at_words && line.byte(stop - 1) == '\\' && !(stop >= 2 && line.byte(stop - 2) == '\\') && next is .Some(_) { stop -= 1 }
+        let (text, map) = read_inline(line, at_words, stop, 0)
+        b.text = text
+        b.map = if shift == 0 { move map } else { [m + shift for m in map] }
+    }
+    r.blocks.push(move b)
+    next
+}
+
+/// `![[target|width]]` or `![label](address)` with nothing else on its line.
+priv fn picture(s: view str) -> Option<(str, str, str)> {
+    if s.starts_with("![[") && s.ends_with("]]") {
+        let inside = s[3..s.len() - 2].clone()
+        if inside.contains("]]") { return .None }
+        let bar = first_of(inside, "|")
+        let target = match bar { .Some(i) => inside[0..i].trim(), .None => inside.trim() }
+        if target.is_empty() { return .None }
+        let label = match bar { .Some(i) => inside[i + 1..].trim(), .None => "" }
+        return .Some((target, label.clone(), label))
+    }
+    if !s.starts_with("![") || !s.ends_with(")") { return .None }
+    let mid = try { s.find_from("](", 2)? } catch { std.NotFound { .. } => return .None }
+    let label = s[2..mid].clone()
+    let address = s[mid + 2..s.len() - 1].trim()
+    if first_of(address, " \"") is .Some(q) { address = address[0..q].trim() }
+    if address.starts_with("<") && address.ends_with(">") { address = address[1..address.len() - 1].clone() }
+    if address.is_empty() || address.contains("](") { return .None }
+    let info = try { label[label.find("|")? + 1..].trim() } catch { std.NotFound { .. } => "" }
+    .Some((address, label, info))
+}
+
+/// `[!warning]- Title`: the type, whether it folds, whether it starts open, and where the title starts.
+priv fn callout_head(line: view str) -> Option<(str, bool, bool, u64)> {
+    if !line.starts_with("[!") { return .None }
+    let end = try { line.find_from("]", 2)? } catch { std.NotFound { .. } => return .None }
+    let style = std.text.lower(line[2..end].clone())
+    if first_of(style, "|") is .Some(bar) { style = style[0..bar].clone() }
+    if style.trim().is_empty() { return .None }
+    let at = end + 1
+    let sign: u8 = if at < line.len() { line.byte(at) } else { ' ' }
+    let folds = sign == '-' || sign == '+'
+    .Some((style.trim(), folds, sign != '-', if folds { at + 1 } else { at }))
+}
+
+/// "made-up-type" becomes "Made up type".
+priv fn title_of(style: str) -> str {
+    let words = style.replace("-", " ")
+    let first = std.num.max(std.text.decode_char(words, 0).len, 1)
+    "${std.text.upper(words[0..first].clone())}${words[first..words.len()]}"
+}
+
+/// Reads a note. Anything that is not Markdown comes out as plain text; nothing makes this fail.
+pub fn read(src: str) -> Note {
+    let r = Reader {}
+    let at: u64 = 0
+    loop {
+        let .Some(next) = r.read_block(src, at) else { break }
+        at = next
+    }
+    Note { blocks: move r.blocks, groups: move r.groups }
+}
+
+/// A block that reads the same whatever stands before it: one that starts at the very front of its line. `front` is
+/// the line's first byte.
+priv fn stands_alone(b: Block, front: u8) -> bool {
+    if b.group != .None || b.depth != 0 || b.marker != .None { return false }
+    if b.kind is .Heading { level } { return b.lead.to_u64() == level + 1 }
+    // Indentation can put a block into a list, and a lone `>` is a quote sign only after a quote.
+    if is_blank(front) || front == '>' { return false }
+    b.lead == 0 && !(b.kind is .Para && b.text.plain.is_empty())
+}
+
+/// The block that holds byte `at`, or the last one before it.
+pub fn Note.block_of(n: Note, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = n.blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if n.blocks[mid].start <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo - std.num.min(lo, 1)
+}
+
+/// Reads a note again after `removed` bytes at `at` became `inserted` others. `n` is what was read before the change,
+/// `src` the text after it. Only the lines that may read differently are read.
+pub fn Note.update(mut n: Note, src: str, at: u64, removed: u64, inserted: u64) {
+    if n.blocks.is_empty() || src.starts_with("\u{feff}") {
+        let fresh = read(src)
+        n.blocks = []
+        n.groups = []
+        for b in fresh.blocks { n.blocks.push(b.clone()) }
+        for g in fresh.groups { n.groups.push(g.clone()) }
+        return
+    }
+    // Two blocks back, because a line can turn the one above it into a table, and then back to one that stands alone.
+    let first = n.block_of(at)
+    first -= std.num.min(first, 2)
+    while first > 0 && !(n.blocks[first].start < at && stands_alone(n.blocks[first], src.byte(n.blocks[first].start))) { first -= 1 }
+    let r = Reader {}
+    let from = if first == 0 { 0 } else { n.blocks[first].start }
+    let kept = if first == 0 { 0 } else { n.blocks[first].groups_before }
+    for g in 0..kept { r.groups.push(n.groups[g].clone()) }
+    let pos = from
+    // The old block that the new reading comes to meet.
+    let meet = n.blocks.len()
+    let old = first
+    loop {
+        let .Some(next) = r.read_block(src, pos) else { break }
+        pos = next
+        if pos <= at + inserted { continue }
+        let was = pos - inserted + removed
+        while old < n.blocks.len() && n.blocks[old].start < was { old += 1 }
+        if old < n.blocks.len() && n.blocks[old].start == was && stands_alone(n.blocks[old], if pos < src.len() { src.byte(pos) } else { '\n' }) {
+            meet = old
+            break
+        }
+    }
+    let tail: Vec<Block> = []
+    let groups_at = r.groups.len()
+    if meet < n.blocks.len() {
+        let was_groups = n.blocks[meet].groups_before
+        for i in meet..n.blocks.len() { tail.push(n.blocks[i].clone()) }
+        for g in was_groups..n.groups.len() {
+            let moved = n.groups[g].clone()
+            if moved.parent is .Some(p) { moved.parent = .Some(p - was_groups + groups_at) }
+            r.groups.push(move moved)
+        }
+        for b in mut tail {
+            b.start = b.start + inserted - removed
+            b.end = b.end + inserted - removed
+            b.groups_before = b.groups_before - was_groups + groups_at
+            if b.group is .Some(g) { b.group = .Some(g - was_groups + groups_at) }
+        }
+    }
+    n.blocks.truncate(first)
+    for b in move r.blocks { n.blocks.push(move b) }
+    for b in move tail { n.blocks.push(move b) }
+    n.groups = move r.groups
+}

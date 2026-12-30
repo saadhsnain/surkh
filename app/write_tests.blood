@@ -1,0 +1,135 @@
+namespace surkh
+
+/// What is done to the block that starts on line `line`: `up`, `down`, `dup`, `del`, or `to N` for a drop before line N.
+priv struct Case { name: str, text: str, line: u64, act: str, want: str }
+
+priv fn done(c: Case) -> str {
+    let l = Lines.of(c.text)
+    let u = unit_at(l, c.line)
+    match c.act {
+        "up" | "down" => {
+            let (slot, depth) = step_slot(l, u.from, u.to, c.act == "up") ?? return l.text()
+            let _ = move_lines(mut l, u.from, u.to, slot, depth)
+        }
+        "dup" => { let _ = duplicate_lines(mut l, u.from, u.to) }
+        "del" => { let _ = delete_lines(mut l, u.from, u.to) }
+        "end" => { let _ = move_lines(mut l, u.from, u.to, l.rows.len(), 0) }
+        _ => { let _ = move_lines(mut l, u.from, u.to, 0, 0) }
+    }
+    l.text()
+}
+
+test "blocks move, copy and go without breaking the Markdown around them" {
+    let table = "| A | B |\n| --- | --- |\n| 1 | 2 |"
+    let cases: Vec<Case> = [
+        Case { name: "empty line is not copied", text: "a\n\nb", line: 1, act: "dup", want: "a\n\nb" }
+        Case { name: "empty line does not move", text: "a\n\nb", line: 1, act: "up", want: "a\n\nb" }
+        Case { name: "only block deleted", text: "one", line: 0, act: "del", want: "" }
+        Case { name: "only block copied", text: "one", line: 0, act: "dup", want: "one\none" }
+        Case { name: "only block cannot move", text: "one", line: 0, act: "up", want: "one" }
+        Case { name: "first down", text: "a\nb\nc", line: 0, act: "down", want: "b\na\nc" }
+        Case { name: "last up", text: "a\nb\nc", line: 2, act: "up", want: "a\nc\nb" }
+        Case { name: "last down stays", text: "a\nb", line: 1, act: "down", want: "a\nb" }
+        Case { name: "spaced stay spaced", text: "a\n\nb\n\nc", line: 4, act: "top", want: "c\n\na\n\nb" }
+        Case { name: "first of spaced deleted", text: "a\n\nb", line: 0, act: "del", want: "b" }
+        Case { name: "last of spaced deleted", text: "a\n\nb\n", line: 2, act: "del", want: "a\n" }
+        Case { name: "crlf kept", text: "a\r\nb\r\n", line: 1, act: "up", want: "b\r\na\r\n" }
+        Case { name: "fence moves whole", text: "a\n```\nx\n\ny\n```", line: 3, act: "up", want: "```\nx\n\ny\n```\na" }
+        Case { name: "fence copied", text: "```go\nx\n```", line: 0, act: "dup", want: "```go\nx\n```\n```go\nx\n```" }
+        Case { name: "open fence is closed when moved", text: "a\n```\nx", line: 1, act: "up", want: "```\nx\n```\na" }
+        Case { name: "fence deleted", text: "a\n```\nx\n```\nb", line: 2, act: "del", want: "a\nb" }
+        Case { name: "table kept apart from words", text: "$table\nwords", line: 3, act: "up", want: "words\n\n$table" }
+        Case { name: "words after a table get a gap", text: "words\n$table", line: 0, act: "down", want: "$table\n\nwords" }
+        Case { name: "table copied stays two tables", text: table.clone(), line: 1, act: "dup", want: "$table\n\n$table" }
+        Case { name: "table deleted", text: "a\n\n$table\n\nb", line: 2, act: "del", want: "a\n\nb" }
+        Case { name: "rule under words gets a gap", text: "---\nwords", line: 0, act: "down", want: "words\n\n---" }
+        Case { name: "quotes stay two", text: "> a\n\nb\n\n> c", line: 4, act: "up", want: "> a\n\n> c\n\nb" }
+        Case { name: "item moves with its children", text: "- a\n  - a1\n- b", line: 0, act: "down", want: "- b\n- a\n  - a1" }
+        Case { name: "item up past children", text: "- a\n  - a1\n- b", line: 2, act: "up", want: "- b\n- a\n  - a1" }
+        Case { name: "nested item among its own", text: "- a\n  - x\n  - y", line: 2, act: "up", want: "- a\n  - y\n  - x" }
+        Case { name: "first child leaves its parent", text: "- a\n  - x", line: 1, act: "up", want: "- x\n- a" }
+        Case { name: "nested item to the top", text: "- a\n  - x", line: 1, act: "top", want: "- x\n- a" }
+        Case { name: "nested item deleted", text: "- a\n  - x\n- b", line: 1, act: "del", want: "- a\n- b" }
+        Case { name: "numbers count again after a move", text: "1. a\n2. b\n3. c", line: 2, act: "up", want: "1. a\n2. c\n3. b" }
+        Case { name: "numbers count again after a drop", text: "1. a\n2. b\n3. c", line: 2, act: "top", want: "1. c\n2. a\n3. b" }
+        Case { name: "numbers count again after a removal", text: "1. a\n2. b\n3. c", line: 0, act: "del", want: "1. b\n2. c" }
+        Case { name: "a copy takes the next number", text: "1. a\n2. b", line: 0, act: "dup", want: "1. a\n2. a\n3. b" }
+        Case { name: "a list begun at 5 stays there", text: "5. a\n6. b", line: 1, act: "up", want: "5. b\n6. a" }
+    ]
+    let wrong: Vec<str> = []
+    for c in cases {
+        let got = done(c)
+        if got != c.want { wrong.push("${c.name}: $got") }
+    }
+    assert wrong == []
+}
+
+priv struct Shaped { text: str, line: u64, shape: Shape, want: str }
+
+test "a line turns into another kind of block" {
+    let cases: Vec<Shaped> = [
+        Shaped { text: "a", line: 0, shape: .H2, want: "## a" }
+        Shaped { text: "## a", line: 0, shape: .Todo, want: "- [ ] a" }
+        Shaped { text: "- [ ] a", line: 0, shape: .Text, want: "a" }
+        Shaped { text: "- a\n  - b", line: 0, shape: .Text, want: "a\n- b" }
+        Shaped { text: "a", line: 0, shape: .Callout, want: "> [!note]\n> a" }
+        Shaped { text: "> [!tip] Hi\n> a", line: 0, shape: .Text, want: "Hi\na" }
+        Shaped { text: "```\nx\ny\n```", line: 0, shape: .Text, want: "x\ny" }
+        Shaped { text: "a", line: 0, shape: .Code, want: "```\na\n```" }
+        Shaped { text: "a", line: 0, shape: .Divider, want: "a\n\n---\n" }
+        Shaped { text: "", line: 0, shape: .Table, want: "| Column | Column |\n| --- | --- |\n|  |  |" }
+        Shaped { text: "> q", line: 0, shape: .Bullet, want: "> - q" }
+        Shaped { text: "above\nx\nbelow", line: 1, shape: .Quote, want: "above\n> x\n\nbelow" }
+    ]
+    let wrong: Vec<str> = []
+    for c in cases {
+        let (got, at) = turned_line(Lines.of(c.text), c.line, c.shape)
+        if got != c.want || at > got.len() { wrong.push("${c.text} => ${got.replace("\n", "/")}") }
+    }
+    assert wrong == []
+}
+
+priv struct Marked { text: str, from: u64, to: u64, mark: Fmt, want: str }
+
+test "a format is put on, taken off and joined" {
+    let cases: Vec<Marked> = [
+        Marked { text: "hello world", from: 0, to: 5, mark: .Bold, want: "**hello** world" }
+        Marked { text: "**hello** world", from: 2, to: 7, mark: .Bold, want: "hello world" }
+        Marked { text: "**hello** world", from: 0, to: 9, mark: .Bold, want: "hello world" }
+        Marked { text: "**hello world**", from: 8, to: 13, mark: .Bold, want: "**hello** world" }
+        Marked { text: "**hello** world", from: 2, to: 15, mark: .Bold, want: "**hello world**" }
+        Marked { text: "**hello** world", from: 2, to: 7, mark: .Italic, want: "***hello*** world" }
+        Marked { text: "***x*** y", from: 3, to: 4, mark: .Italic, want: "**x** y" }
+        Marked { text: "- [ ] task", from: 0, to: 10, mark: .Highlight, want: "- [ ] ==task==" }
+        Marked { text: "<u>a</u>", from: 3, to: 4, mark: .Underline, want: "a" }
+        Marked { text: "one\ntwo", from: 0, to: 7, mark: .Strike, want: "~~one~~\n~~two~~" }
+    ]
+    let wrong: Vec<str> = []
+    for c in cases {
+        let got = toggle_mark(c.text, c.from, c.to, c.mark)
+        if got.text != c.want { wrong.push("${c.text}: ${got.text}") }
+    }
+    assert wrong == []
+}
+
+test "links are made, changed and taken away" {
+    let (made, from, to) = linked("see the docs", 8, 12, "https://a.dev")
+    assert made == "see the [docs](https://a.dev)" && made[from..to] == "docs"
+    let (changed, _, _) = linked(made, from, to, "#3")
+    assert changed == "see the [docs](#3)"
+    let (gone, _, _) = linked(changed, from, to, "")
+    assert gone == "see the docs"
+    assert as_address("surkh.app") == .Some("https://surkh.app") && as_address("two words") == .None
+}
+
+test "the slash menu turns the empty last line, not the one above it" {
+    let text = "## Notes\n"
+    let (got, at) = turned_line(Lines.around(text, text.len()), 1, .H2)
+    assert got == "## Notes\n## " && at == got.len()
+}
+
+test "an equation takes two dollars, and one dollar is money" {
+    let (got, _) = turned_line(Lines.of("x^2"), 0, .Equation)
+    assert got == "$$$$\nx^2\n$$$$"
+    assert class_of("$$5 a day") == .Para && class_of("$$$$") == .Math
+}

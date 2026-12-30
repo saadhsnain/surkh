@@ -1,0 +1,140 @@
+namespace kit.menu_tests
+
+const WINDOW: ui.Size = ui.Size { w: 800.0, h: 600.0 }
+
+priv fn put(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { kit.place(ui.Rect { x, y, w: 40.0, h: 20.0 }, w, h, WINDOW) }
+
+test "a popover goes below its anchor when it fits" {
+    assert put(100.0, 100.0, 200.0, 300.0) == ui.Rect { x: 100.0, y: 124.0, w: 200.0, h: 300.0 }
+}
+
+test "it flips above when there is only room there" {
+    assert put(100.0, 500.0, 200.0, 300.0) == ui.Rect { x: 100.0, y: 196.0, w: 200.0, h: 300.0 }
+}
+
+test "it shifts left at the right edge and never leaves the window" {
+    assert put(750.0, 100.0, 200.0, 100.0).x == 592.0
+    assert put(-30.0, 100.0, 200.0, 100.0).x == 8.0
+}
+
+test "too tall for either side, it takes the larger one and is cut to fit" {
+    assert put(10.0, 200.0, 200.0, 500.0) == ui.Rect { x: 10.0, y: 224.0, w: 200.0, h: 368.0 }
+    assert put(10.0, 380.0, 200.0, 500.0) == ui.Rect { x: 10.0, y: 8.0, w: 200.0, h: 368.0 }
+}
+
+test "with no real room beside the anchor it covers it, and it is never larger than the window" {
+    let small = kit.place(ui.Rect { x: 0.0, y: 100.0, w: 10.0, h: 20.0 }, 900.0, 180.0, ui.Size { w: 300.0, h: 220.0 })
+    assert small == ui.Rect { x: 8.0, y: 32.0, w: 284.0, h: 180.0 }
+}
+
+@derive(Eq, Show)
+priv enum Msg {
+    None
+    Rename
+    Delete
+    Close
+    Typed { text: str }
+    Up
+    Down
+    Enter
+}
+
+priv struct Test { last: Msg = .None, sent: u64 = 0, lit: Option<u64> = .None }
+
+priv fn look() -> kit.Look {
+    let c = ui.Color.from_rgb(0x808080, 1.0)
+    kit.Look { paper: c, panel: c, surface: c, ink: c, soft: c, muted: c, line: c, hover: c, accent: c, on_accent: c, light: c, shadow: c, body: 0, bold: 0, code: 0, dark: false }
+}
+
+priv fn items() -> Vec<kit.Item<Msg>> {
+    let delete = kit.item("Delete", Msg.Delete)
+    delete.danger = true
+    let off = kit.item("Off", Msg.Enter)
+    off.disabled = true
+    [kit.heading("Page"), kit.item("Rename", Msg.Rename), off, kit.separator(), delete]
+}
+
+priv fn typed(move text: str) -> Msg { .Typed { text } }
+
+priv fn draw(s: Test, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        let filter: kit.Filter<Msg> = kit.Filter { value: "", placeholder: "Search", typed: typed, up: .Up, down: .Down, enter: .Enter }
+        kit.menu(mut v, "menu", ui.Rect { x: 100.0, y: 50.0, w: 40.0, h: 20.0 }, 220.0, WINDOW, look(), items(), s.lit, .Some(filter), Msg.Close)
+    }
+}
+
+priv fn on(mut s: Test, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.last = msg
+    s.sent += 1
+    cmds
+}
+
+priv fn click(mut w: ui.Scene<Msg>, mut s: Test, x: f32, y: f32) {
+    w.input_with(mut s, .Move { x, y }, draw, on)
+    w.input_with(mut s, .Down { x, y }, draw, on)
+    w.input_with(mut s, .Up { x, y }, draw, on)
+}
+
+test "the keyboard steps over headings, separators and disabled lines, round the ends" {
+    let list = items()
+    assert kit.next_item(list, .None, true) == .Some(1u64)
+    assert kit.next_item(list, .Some(1u64), true) == .Some(4u64)
+    assert kit.next_item(list, .Some(4u64), true) == .Some(1u64)
+    assert kit.next_item(list, .Some(1u64), false) == .Some(4u64)
+    assert kit.next_item(list, .None, false) == .Some(4u64)
+}
+
+test "a press on a line sends its message, one inside does nothing, one outside closes, and Escape closes" {
+    let s = Test {}
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // The box starts at (100, 74); 6 of padding, a filter of 38, then a heading of 26 and rows of 30.
+    click(mut w, mut s, 150.0, 74.0 + 6.0 + 38.0 + 26.0 + 15.0)
+    assert s.last == .Rename && s.sent == 1
+    // A disabled line and the box's own ground send nothing.
+    click(mut w, mut s, 150.0, 74.0 + 6.0 + 38.0 + 26.0 + 45.0)
+    click(mut w, mut s, 102.0, 76.0)
+    assert s.sent == 1
+    click(mut w, mut s, 500.0, 400.0)
+    assert s.last == .Close && s.sent == 2
+    s.last = .None
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert s.last == .Close && s.sent == 3
+}
+
+test "the filter takes the keyboard: typing, arrows, Enter and Escape reach the app" {
+    let s = Test {}
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: kit.filter_id(ui.Id.root().child("root"), "menu") }, draw, on)
+    w.input_with(mut s, .Commit { text: "re" }, draw, on)
+    assert s.last == .Typed { text: "re" }
+    for (key, want) in [(ui.KeyIn.Down, Msg.Down), (.Up, .Up), (.Enter, .Enter), (.Escape, .Close)] {
+        w.input_with(mut s, .Key { key }, draw, on)
+        assert s.last == want
+    }
+}
+
+test "a list higher than the window shows the line the keyboard chose" {
+    let s = Test { lit: .Some(29u64) }
+    let w = ui.Scene.open<Msg>(256, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, tall)
+    // The box is cut to the room below the anchor, 74 to 592. Sixteen lines fit from 80, the chosen one last.
+    w.input_with(mut s, .Down { x: 150.0, y: 545.0 }, tall, on)
+    w.input_with(mut s, .Up { x: 150.0, y: 545.0 }, tall, on)
+    assert s.last == .Typed { text: "29" }
+}
+
+priv fn tall(s: Test, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        let lines: Vec<kit.Item<Msg>> = []
+        for i in 0..60u64 { lines.push(kit.item("Line $i", Msg.Typed { text: "$i" })) }
+        kit.menu(mut v, "menu", ui.Rect { x: 100.0, y: 50.0, w: 40.0, h: 20.0 }, 220.0, WINDOW, look(), lines, s.lit, .None, Msg.Close)
+    }
+}

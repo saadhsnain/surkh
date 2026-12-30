@@ -1,0 +1,50 @@
+/// What the head of a page needs besides `Info`: typing into the intro, property colours and dates.
+namespace core
+
+priv fn Book.live_page(b: Book, id: u64) -> Option<u64> {
+    for i in 0..b.pages.len() {
+        if b.pages[i].id == id && !b.pages[i].trash { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Book.set_intro(mut b: Book, id: u64, value: str) {
+    let i = b.live_page(id) ?? return
+    b.pages[i].intro = value.clone()
+}
+
+/// When page `id` was last changed, in milliseconds since 1970; 0 when unknown.
+pub fn Book.edited_at(b: Book, id: u64) -> u64 {
+    let i = b.live_page(id) ?? return 0
+    b.pages[i].edited
+}
+
+pub fn Book.created_at(b: Book, id: u64) -> u64 {
+    let i = b.live_page(id) ?? return 0
+    b.pages[i].created
+}
+
+/// The colours a choice gets when none was picked, by its place in the list.
+const DEFAULT_TINTS: [str; 8] = ["green", "amber", "gray", "blue", "purple", "red", "pink", "brown"]
+
+/// The colour name of a status (`key` is "status") or of a choice of the column `key` in database `db`.
+pub fn Book.tint_name(b: Book, db: u64, key: str, name: str) -> str {
+    let i = b.live_page(db) ?? return "gray"
+    if key == "status" {
+        for at in 0..b.pages[i].stages.len() {
+            if b.pages[i].stages[at] != name { continue }
+            let chosen = b.pages[i].tints.get_cloned(at) ?? ""
+            return if chosen.is_empty() { DEFAULT_TINTS[at % 8] } else { chosen }
+        }
+        return "gray"
+    }
+    for c in 0..b.pages[i].schema.len() {
+        if "p${b.pages[i].schema[c].id}" != key { continue }
+        for at in 0..b.pages[i].schema[c].choices.len() {
+            if b.pages[i].schema[c].choices[at].name != name { continue }
+            let chosen = b.pages[i].schema[c].choices[at].color.clone()
+            return if chosen.is_empty() { DEFAULT_TINTS[at % 8] } else { chosen }
+        }
+    }
+    "gray"
+}

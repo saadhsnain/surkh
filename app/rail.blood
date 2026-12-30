@@ -1,0 +1,705 @@
+/// The sidebar, and the screens it leads to: what they show, and what their messages do.
+namespace surkh
+
+/// Below this window width the sidebar is narrower.
+const NARROW_WINDOW: f32 = 1020.0
+const NARROW_RAIL: f32 = 218.0
+
+pub fn rail_width(look: theme.Theme, window: f32) -> f32 { if window <= NARROW_WINDOW { NARROW_RAIL } else { look.space.rail } }
+
+/// How many pages the palette and Home list at most.
+const MOST_HITS: u64 = 40
+const CARDS: u64 = 8
+
+/// A page as a list shows it. `glyph` is empty for a page without an icon of its own.
+@derive(Eq, Show)
+pub struct Entry { id: u64, label: str, glyph: str, path: str, edited: u64 = 0 }
+
+/// One line of the sidebar.
+@derive(Eq)
+pub enum Side {
+    Heading { text: str, add: bool }
+    Page { id: u64, label: str, glyph: str, depth: u64, fav: bool, expandable: bool, open: bool }
+    Add
+}
+
+/// One line of Tasks or Trash.
+@derive(Eq)
+pub enum Line {
+    Title
+    Tabs
+    Group { id: u64, label: str, glyph: str, path: str }
+    Todo { id: u64, intro: bool, line: u64, done: bool, text: str }
+    Deleted { id: u64, label: str, glyph: str, path: str }
+    Empty { text: str }
+}
+
+/// What floats over the window. Points are where it was asked for.
+@derive(Eq)
+pub enum Popup {
+    Closed
+    Actions { id: u64, x: f32, y: f32, favorite: bool, movable: bool }
+    Move { id: u64, x: f32, y: f32, query: str, chosen: u64, hits: Vec<Entry> }
+    Rename { id: u64, x: f32, y: f32, was: str }
+    Workspace
+    Purge { id: u64, label: str }
+}
+
+/// What a line of the palette does.
+@derive(Copy, Eq, Show)
+pub enum Act { Open { id: u64 }, NewPage, Home, Tasks, Appearance, Sidebar }
+
+@derive(Eq)
+pub struct Hit { act: Act, label: str, glyph: str, path: str = "", excerpt: str = "" }
+
+pub struct Palette {
+    open: bool = false
+    query: str = ""
+    pages: Vec<Entry> = []
+    hits: Vec<Hit> = []
+    chosen: u64 = 0
+    lines: Stack = Stack {}
+}
+
+pub struct Rail {
+    side: Vec<Side> = []
+    tree: Stack = Stack {}
+    lines: Vec<Line> = []
+    list: Stack = Stack {}
+    /// Home's cards and favorites.
+    recent: Vec<Entry> = []
+    favorites: Vec<Entry> = []
+    popup: Popup = .Closed
+    palette: Palette = Palette {}
+    /// The line of the sidebar under the pointer.
+    hover: u64 = 0
+    /// A page being dragged in the tree, and the page it would go into: 0 for the top level.
+    drag: Option<(u64, Option<u64>)> = .None
+    done: bool = false
+    /// Tasks ticked on this visit stay in place, so a mistake is one click to undo.
+    ticked: Vec<(u64, bool, u64)> = []
+    open_count: u64 = 0
+    done_count: u64 = 0
+    toast: str = ""
+    toasts: u64 = 0
+    zone: Option<i32> = .None
+}
+
+@derive(Eq)
+pub enum RailMsg {
+    /// Opens or closes a page in the tree.
+    Toggle { id: u64 }
+    /// A new page inside `parent`, or at the top for 0.
+    New { parent: u64 }
+    ScrollTree { dy: f32 }
+    ScrollList { dy: f32 }
+    Hover { key: u64 }
+    Unhover { key: u64 }
+    Actions { id: u64, x: f32, y: f32 }
+    Rename { id: u64, x: f32, y: f32 }
+    Retitle { text: str }
+    Revert
+    Favorite { id: u64 }
+    Duplicate { id: u64 }
+    AskMove { id: u64, x: f32, y: f32 }
+    MoveQuery { text: str }
+    MoveStep { down: bool }
+    MoveEnter
+    MoveTo { id: u64, to: u64 }
+    CopyLink { id: u64 }
+    Delete { id: u64 }
+    Workspace
+    /// 0 follows macOS, 1 light, 2 dark.
+    Appearance { mode: u64 }
+    Close
+    Drag { id: u64, over: Option<u64> }
+    Drop
+    DragEnd
+    Find
+    Query { text: str }
+    Step { down: bool }
+    Enter
+    Pick { act: Act }
+    ScrollHits { dy: f32 }
+    Tab { done: bool }
+    Tick { id: u64, intro: bool, line: u64 }
+    Restore { id: u64 }
+    AskPurge { id: u64 }
+    Purge
+    ToastDone { n: u64 }
+}
+
+/// Seconds that the Mac's time is ahead of UTC at `ms`.
+pub fn local_offset(ms: u64) -> Option<i32> needs { std.sys.Fs } {
+    try {
+        let zone = time.TimeZone.parse(std.sys.Fs.read("/etc/localtime")?.view_of())?
+        .Some(zone.offset_at((ms / 1000).to_i64()).offset_secs)
+    } catch { std.sys.IoError { .. } => .None, time.TzError { .. } => .None }
+}
+
+pub fn greeting(ms: u64, offset: i32, owner: str) -> str {
+    let secs = (ms / 1000).to_i64() + offset.to_i64()
+    let hour = if secs < 0 { 0 } else { secs % 86400 / 3600 }
+    let part = if hour >= 5 && hour < 12 { "Good morning" } else if hour >= 12 && hour < 18 { "Good afternoon" } else { "Good evening" }
+    if owner.is_empty() { part } else { "$part, $owner" }
+}
+
+/// Icons of plain pages are names of drawn icons, not something to show as text.
+priv fn glyph_of(icon: str) -> str { if icon.is_empty() || std.text.is_ascii_alnum(icon.byte(0)) { "" } else { icon.clone() } }
+
+/// The live pages, and which of them hold which.
+priv struct Tree {
+    pages: Vec<core.Info>
+    at: Map<u64, u64>
+    /// For a page that holds others, where its list is in `lists`.
+    held: Map<u64, u64>
+    lists: Vec<Vec<u64>>
+}
+
+priv fn tree_of(book: core.Book) -> Tree {
+    let pages = book.live()
+    let at = Map.new<u64, u64>()
+    let held = Map.new<u64, u64>()
+    let lists: Vec<Vec<u64>> = []
+    for i in 0..pages.len() {
+        at.insert(pages[i].id, i)
+        let parent = pages[i].parent
+        if !held.contains(parent) {
+            held.insert(parent, lists.len())
+            lists.push([])
+        }
+        if held.lookup(parent) is .Some(k) { lists[k].push(i) }
+    }
+    Tree { pages: move pages, at: move at, held: move held, lists: move lists }
+}
+
+/// The names of the pages above, from the top.
+priv fn path_of(t: Tree, parent: u64) -> str {
+    let names: Vec<str> = []
+    let id = parent
+    for _ in 0..16 {
+        let .Some(i) = t.at.lookup(id) else { break }
+        names.push(t.pages[i].label.clone())
+        id = t.pages[i].parent
+    }
+    names.reverse()
+    std.text.join(names, " / ")
+}
+
+priv fn entry_of(t: Tree, i: u64) -> Entry {
+    let path = path_of(t, t.pages[i].parent)
+    Entry { id: t.pages[i].id, label: t.pages[i].label.clone(), glyph: glyph_of(t.pages[i].icon), path: if path.is_empty() { "Private" } else { path }, edited: t.pages[i].edited }
+}
+
+/// Newest first; pages changed at the same time keep their order.
+priv fn newest(t: Tree, most: u64) -> Vec<Entry> {
+    let order: Vec<(u64, u64)> = [(std.u64.MAX - t.pages[i].edited, i) for i in 0..t.pages.len()]
+    order.sort()
+    [entry_of(t, order[k].1) for k in 0..std.num.min(most, order.len())]
+}
+
+priv fn add_side(mut r: Rail, move line: Side) {
+    r.tree.push(match line { .Heading { .. } => 49.0, _ => 35.0 })
+    r.side.push(move line)
+}
+
+priv fn walk(mut r: Rail, t: Tree, expanded: Vec<u64>, parent: u64, depth: u64) {
+    if depth > 32 { return }
+    let .Some(slot) = t.held.lookup(parent) else { return }
+    for k in 0..t.lists[slot].len() {
+        let i = t.lists[slot][k]
+        let id = t.pages[i].id
+        let expandable = t.held.contains(id)
+        let open = expandable && expanded.contains(id)
+        add_side(mut r, .Page { id, label: t.pages[i].label.clone(), glyph: glyph_of(t.pages[i].icon), depth, fav: false, expandable, open })
+        if open { walk(mut r, t, expanded, id, depth + 1) }
+    }
+}
+
+pub fn State.refresh_rail(mut s: State) {
+    let t = tree_of(s.book)
+    s.rail.side = []
+    s.rail.tree.clear()
+    let first = true
+    for i in 0..t.pages.len() {
+        if !t.pages[i].favorite { continue }
+        if first { add_side(mut s.rail, .Heading { text: "Favorites", add: false }) }
+        first = false
+        add_side(mut s.rail, .Page { id: t.pages[i].id, label: t.pages[i].label.clone(), glyph: glyph_of(t.pages[i].icon), depth: 0, fav: true, expandable: false, open: false })
+    }
+    add_side(mut s.rail, .Heading { text: "Private", add: true })
+    walk(mut s.rail, t, s.book.expanded, 0, 0)
+    add_side(mut s.rail, .Add)
+
+    s.rail.lines = []
+    s.rail.list.clear()
+    s.rail.recent = []
+    s.rail.favorites = []
+    match s.screen {
+        .Home => {
+            s.rail.recent = newest(t, CARDS)
+            for i in 0..t.pages.len() { if t.pages[i].favorite { s.rail.favorites.push(entry_of(t, i)) } }
+        }
+        .Tasks => s.list_tasks(t)
+        .Trash => s.list_trash(t)
+        .Page => ()
+    }
+}
+
+priv fn add_line(mut r: Rail, move line: Line) {
+    r.list.push(match line {
+        .Title => 130.0
+        .Tabs => 40.0
+        .Group { .. } => 58.0
+        .Todo { .. } => 33.0
+        .Deleted { .. } => 46.0
+        .Empty { .. } => 48.0
+    })
+    r.lines.push(move line)
+}
+
+priv fn State.list_tasks(mut s: State, t: Tree) {
+    s.rail.open_count = 0
+    s.rail.done_count = 0
+    add_line(mut s.rail, .Title)
+    add_line(mut s.rail, .Tabs)
+    for i in 0..t.pages.len() {
+        let id = t.pages[i].id
+        let group = false
+        for intro in [true, false] {
+            let found = tasks_in(if intro { t.pages[i].intro } else { t.pages[i].body })
+            for task in found {
+                if task.done { s.rail.done_count += 1 } else { s.rail.open_count += 1 }
+                if task.done != s.rail.done && !s.rail.ticked.contains((id, intro, task.line)) { continue }
+                if !group {
+                    add_line(mut s.rail, .Group { id, label: t.pages[i].label.clone(), glyph: glyph_of(t.pages[i].icon), path: path_of(t, t.pages[i].parent) })
+                    group = true
+                }
+                add_line(mut s.rail, .Todo { id, intro, line: task.line, done: task.done, text: task.text.clone() })
+            }
+        }
+    }
+    if s.rail.lines.len() == 2 {
+        let text = if s.rail.done { "Nothing completed yet." }
+            else if s.rail.done_count > 0 { "All done. New to-dos from your pages will show up here." }
+            else { "Type /todo on any page and it will show up here." }
+        add_line(mut s.rail, .Empty { text })
+    }
+}
+
+priv fn State.list_trash(mut s: State, t: Tree) {
+    add_line(mut s.rail, .Title)
+    for p in s.book.trashed() {
+        // A page inside another deleted page comes back with that one.
+        if p.parent != 0 && !t.at.contains(p.parent) { continue }
+        let path = path_of(t, p.parent)
+        add_line(mut s.rail, .Deleted { id: p.id, label: p.label.clone(), glyph: glyph_of(p.icon), path })
+    }
+    if s.rail.lines.len() == 1 { add_line(mut s.rail, .Empty { text: "Trash is empty." }) }
+}
+
+/// Home, Tasks or Trash is coming on screen.
+pub fn State.enter_screen(mut s: State) {
+    s.flush_draft()
+    s.rail.ticked = []
+    s.rail.list.scroll = 0.0
+    s.rail.popup = .Closed
+    s.refresh_rail()
+}
+
+/// Opens the tree down to page `id`.
+pub fn State.reveal(mut s: State, id: u64) {
+    let changed = false
+    let at = s.book.parent(id)
+    for _ in 0..32 {
+        if at == 0 { break }
+        if !s.book.expanded.contains(at) {
+            s.book.expanded.push(at)
+            changed = true
+        }
+        at = s.book.parent(at)
+    }
+    if changed { s.refresh_rail() }
+    s.show_row(id)
+}
+
+/// Scrolls the sidebar to page `id`, unless a line of it is already in sight.
+fn State.show_row(mut s: State, id: u64) {
+    let view = tree_view(s.height)
+    let off = s.rail.tree.offset(view)
+    let found: Option<u64> = .None
+    for i in 0..s.rail.side.len() {
+        if !(s.rail.side[i] is .Page { id: other, .. } && other == id) { continue }
+        // A row under the pinned name of its section is not in sight.
+        if s.rail.tree.tops[i] >= off + (if off > 0.0 { PINNED } else { 0.0 }) && s.rail.tree.tops[i + 1] <= off + view { return }
+        found = .Some(i)
+    }
+    let i = found ?? return
+    s.rail.tree.reveal(i, view)
+    if s.rail.tree.scroll == s.rail.tree.tops[i] { s.rail.tree.scroll = std.num.max(s.rail.tree.tops[i] - PINNED, 0.0) }
+}
+
+/// The height of the sidebar's scrolling part.
+pub fn tree_view(height: f32) -> f32 { std.num.max(height - TREE_TOP - 100.0, 0.0) }
+
+/// The path of ids to the title that `draw_head` draws, so that a new page can be named at once.
+pub fn title_field() -> ui.Id {
+    ui.key("root").child("app").child("main").child("work").child("page").child("b0").child("head").child("title").child("field")
+}
+
+priv fn State.change(mut s: State, op: str, id: u64, value: str, num: u64) -> bool {
+    s.flush_draft()
+    if !s.book.apply(op, id, core.Change { value: value.clone(), num, now: s.wall_ms }) { return false }
+    s.touch()
+    true
+}
+
+priv fn State.rail_say(mut s: State, text: str, mut cmds: ui.Cmds<Msg>) {
+    s.rail.toast = text.clone()
+    s.rail.toasts += 1
+    cmds.after(std.time.millis(2500), .Rail { msg: .ToastDone { n: s.rail.toasts } })
+}
+
+priv fn State.new_page(mut s: State, parent: u64, mut cmds: ui.Cmds<Msg>) {
+    let id = s.book.next_id()
+    if !s.change("create", parent, "", 0) { return }
+    s.go(id)
+    cmds.focus(title_field())
+}
+
+priv fn State.move_page(mut s: State, id: u64, to: u64, mut cmds: ui.Cmds<Msg>) {
+    if s.book.parent(id) == to || id == to { return }
+    if !s.change("move", id, "", to) {
+        s.rail_say("That page can’t go there.", mut cmds)
+        return
+    }
+    s.reveal(id)
+    s.refresh_head()
+}
+
+/// The places a page can go: the top level, and every page without a table that is not the page or inside it.
+priv fn State.places(s: State, id: u64, query: str) -> Vec<Entry> {
+    let t = tree_of(s.book)
+    let needle = query.trim()
+    let finder = fuzzy.Matcher.new(.Insensitive)
+    let ranked: Vec<(i64, u64)> = []
+    for i in 0..t.pages.len() {
+        if !t.pages[i].table.is_empty() { continue }
+        let at = t.pages[i].id
+        let inside = false
+        for _ in 0..32 {
+            if at == id { inside = true }
+            let .Some(k) = t.at.lookup(at) else { break }
+            at = t.pages[k].parent
+        }
+        if inside { continue }
+        if needle.is_empty() { ranked.push((0, i)) }
+        else if finder.score_only(std.bytes.of_str(needle), std.bytes.of_str(t.pages[i].label)) is .Some(score) { ranked.push((-score, i)) }
+    }
+    ranked.sort()
+    let out: Vec<Entry> = []
+    if needle.is_empty() || std.text.lower("Private").contains(std.text.lower(needle)) { out.push(Entry { id: 0, label: "Private", glyph: "", path: "" }) }
+    for k in 0..std.num.min(MOST_HITS, ranked.len()) { out.push(entry_of(t, ranked[k].1)) }
+    out
+}
+
+priv fn actions() -> Vec<Hit> {
+    [
+        Hit { act: .NewPage, label: "New page", glyph: "", path: "⌘ N" }
+        Hit { act: .Home, label: "Go to Home", glyph: "" }
+        Hit { act: .Tasks, label: "Go to Tasks", glyph: "" }
+        Hit { act: .Appearance, label: "Toggle appearance", glyph: "" }
+        Hit { act: .Sidebar, label: "Toggle sidebar", glyph: "", path: "⌘ \\" }
+    ]
+}
+
+/// The pages for what was typed: titles that match loosely come first, best first, then pages whose text,
+/// notes or properties hold the words. Without words, the pages changed last and what can be done.
+pub fn search_hits(book: core.Book, pages: Vec<Entry>, query: str) -> Vec<Hit> {
+    let needle = query.trim()
+    let out: Vec<Hit> = []
+    let finder = fuzzy.Matcher.new(.Insensitive)
+    if needle.is_empty() {
+        let order: Vec<(u64, u64)> = [(std.u64.MAX - pages[i].edited, i) for i in 0..pages.len()]
+        order.sort()
+        for k in 0..std.num.min(6, order.len()) {
+            let p = pages.get_view(order[k].1) ?? continue
+            out.push(Hit { act: .Open { id: p.id }, label: p.label.clone(), glyph: p.glyph.clone(), path: p.path.clone() })
+        }
+        for a in actions() { out.push(a.clone()) }
+        return out
+    }
+    let low = std.text.lower(needle)
+    let ranked: Vec<(i64, u64)> = []
+    for i in 0..pages.len() {
+        if finder.score_only(std.bytes.of_str(needle), std.bytes.of_str(pages[i].label)) is .Some(score) {
+            // A title that holds the words as typed beats letters found here and there.
+            let whole: i64 = if std.text.lower(pages[i].label).contains(low) { 1000000 } else { 0 }
+            ranked.push((-(score + whole), i))
+        }
+    }
+    ranked.sort()
+    let found = book.search(needle)
+    let text_of = Map.new<u64, u64>()
+    for k in 0..found.len() { text_of.insert(found[k].id, k) }
+    let listed = Set.new<u64>()
+    let take: Vec<u64> = []
+    for k in 0..std.num.min(MOST_HITS, ranked.len()) {
+        take.push(ranked[k].1)
+        listed.insert(pages[ranked[k].1].id)
+    }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..pages.len() {
+        if text_of.contains(pages[i].id) && !listed.contains(pages[i].id) { order.push((std.u64.MAX - pages[i].edited, i)) }
+    }
+    order.sort()
+    for k in 0..order.len() {
+        if take.len() >= MOST_HITS { break }
+        take.push(order[k].1)
+    }
+    for i in take {
+        let p = pages.get_view(i) ?? continue
+        let text = ""
+        if text_of.lookup(p.id) is .Some(k) {
+            let f = found.get_view(k) ?? continue
+            if excerpt(f.body, low) is .Some(x) { text = x }
+            else if excerpt(f.intro, low) is .Some(x) { text = x }
+            else {
+                for c in book.columns(f.parent) {
+                    if excerpt(book.cell(p.id, c.at), low) is .Some(x) {
+                        text = "${c.name}: $x"
+                        break
+                    }
+                }
+            }
+        }
+        out.push(Hit { act: .Open { id: p.id }, label: p.label.clone(), glyph: p.glyph.clone(), path: p.path.clone(), excerpt: text })
+    }
+    for a in actions() {
+        if std.text.lower(a.label).contains(low) { out.push(a.clone()) }
+    }
+    out
+}
+
+/// How high a line of the palette is.
+pub fn hit_height(h: Hit) -> f32 { if h.excerpt.is_empty() { 36.0 } else { 54.0 } }
+
+/// The height of the palette's list.
+pub fn hits_view(height: f32) -> f32 { std.num.clamp(height * 0.64 - 60.0, 90.0, 420.0) }
+
+priv fn Palette.show(mut p: Palette, book: core.Book) {
+    p.hits = search_hits(book, p.pages, p.query)
+    p.chosen = 0
+    p.lines.clear()
+    p.lines.scroll = 0.0
+    for h in p.hits { p.lines.push(hit_height(h)) }
+}
+
+priv fn State.open_palette(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.flush_draft()
+    s.stop_writing()
+    let t = tree_of(s.book)
+    s.rail.palette = Palette { open: true, pages: [entry_of(t, i) for i in 0..t.pages.len()] }
+    s.rail.palette.show(s.book)
+    s.rail.popup = .Closed
+    cmds.focus(ui.key("root").child("palette").child("box").child("query").child("text"))
+}
+
+priv fn State.run_act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) {
+    s.rail.palette = Palette {}
+    cmds.focus(ui.Id.none())
+    match act {
+        .Open { id } => s.go(id)
+        .NewPage => s.new_page(0, mut cmds)
+        .Home => cmds.send(.Show { screen: .Home })
+        .Tasks => cmds.send(.Show { screen: .Tasks })
+        .Appearance => {
+            s.book.appearance = if s.look.dark { "light" } else { "dark" }
+            s.touch()
+        }
+        .Sidebar => cmds.send(.Sidebar)
+    }
+}
+
+/// Ticks a task from the list, in the page it is written on. The page's own draft takes it, so that undo and the
+/// text stay right.
+priv fn State.tick_task(mut s: State, id: u64, intro: bool, line: u64) {
+    s.flush_draft()
+    let .Some(info) = s.book.info(id) else { return }
+    let text = if intro { info.intro.clone() } else { info.body.clone() }
+    let .Some((at, done)) = tick_at(text, line) else { return }
+    let mark = if done { " " } else { "x" }
+    let next = "${text[..at]}$mark${text[at + 1..]}"
+    if intro {
+        if !s.book.apply("intro", id, core.Change { value: next, now: s.wall_ms }) { return }
+    } else if s.drafts.find_index({ d => d.id == id }) is .Some(i) {
+        s.drafts[i].sync(text)
+        s.drafts[i].swap(at, at + 1, mark)
+        s.store_draft(i)
+    } else {
+        s.book.set_body(id, next)
+        s.book.stamp(id, s.wall_ms)
+    }
+    if !s.rail.ticked.contains((id, intro, line)) { s.rail.ticked.push((id, intro, line)) }
+    s.touch()
+}
+
+pub fn State.on_rail(mut s: State, move msg: RailMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Toggle { id } => {
+            s.book.toggle(id)
+            s.touch()
+        }
+        .New { parent } => {
+            s.rail.palette = Palette {}
+            s.rail.popup = .Closed
+            s.new_page(parent, mut cmds)
+        }
+        .ScrollTree { dy } => s.rail.tree.scroll_by(dy, tree_view(s.height))
+        .ScrollList { dy } => s.rail.list.scroll_by(dy, s.view_height())
+        .ScrollHits { dy } => s.rail.palette.lines.scroll_by(dy, hits_view(s.height))
+        .Hover { key } => { s.rail.hover = key }
+        .Unhover { key } => { if s.rail.hover == key { s.rail.hover = 0 } }
+        .Actions { id, x, y } => {
+            let .Some(info) = s.book.info(id) else { return }
+            let under = s.book.info(info.parent)
+            let movable = if under is .Some(p) { p.table.is_empty() } else { true }
+            s.rail.popup = .Actions { id, x, y, favorite: info.favorite, movable }
+            cmds.focus(ui.Id.none())
+        }
+        .Close => { s.rail.popup = .Closed }
+        .Rename { id, x, y } => {
+            s.stop_writing()
+            s.rail.popup = .Rename { id, x, y, was: s.book.title(id) }
+            cmds.focus(kit.field_id(ui.key("root").child("rename").child("box").child("name"), "text"))
+        }
+        .Retitle { text } => {
+            if s.rail.popup is .Rename { id, .. } {
+                s.book.set_title(id, text)
+                s.book.stamp(id, s.wall_ms)
+                s.touch()
+            }
+        }
+        .Revert => {
+            if s.rail.popup is .Rename { id, was, .. } {
+                s.book.set_title(id, was)
+                s.touch()
+            }
+            s.rail.popup = .Closed
+        }
+        .Favorite { id } => {
+            s.rail.popup = .Closed
+            let _ = s.change("favorite", id, "", 0)
+        }
+        .Duplicate { id } => {
+            s.rail.popup = .Closed
+            let next = s.book.next_id()
+            if s.change("duplicate", id, "", 0) { s.go(next) }
+        }
+        .AskMove { id, x, y } => {
+            s.rail.popup = .Move { id, x, y, query: "", chosen: 0, hits: s.places(id, "") }
+            cmds.focus(kit.filter_id(ui.key("root"), "move"))
+        }
+        .MoveQuery { text } => {
+            if s.rail.popup is .Move { id, x, y, .. } {
+                s.rail.popup = .Move { id, x, y, query: text.clone(), chosen: 0, hits: s.places(id, text) }
+            }
+        }
+        .MoveStep { down } => {
+            if s.rail.popup is .Move { id, x, y, query, chosen, hits } {
+                let n = std.num.max(hits.len(), 1u64)
+                let next = if down { (chosen + 1) % n } else { (chosen + n - 1) % n }
+                s.rail.popup = .Move { id, x, y, query: query.clone(), chosen: next, hits: hits.clone() }
+            }
+        }
+        .MoveEnter => {
+            if s.rail.popup is .Move { id, chosen, hits, .. } && chosen < hits.len() {
+                let to = hits[chosen].id
+                s.rail.popup = .Closed
+                s.move_page(id, to, mut cmds)
+            }
+        }
+        .MoveTo { id, to } => {
+            s.rail.popup = .Closed
+            s.move_page(id, to, mut cmds)
+        }
+        .CopyLink { id } => {
+            s.rail.popup = .Closed
+            let title = s.book.title(id)
+            s.errands.clip = .Some("[${if title.is_empty() { "Untitled" } else { title }}](#$id)")
+            s.rail_say("Link copied", mut cmds)
+        }
+        .Delete { id } => {
+            s.rail.popup = .Closed
+            let was = s.screen == .Page && s.book.current == id
+            let parent = s.book.parent(id)
+            if s.change("trash", id, "", 0) {
+                // A page inside the deleted one goes away too; its parent is the nearest that stays.
+                if parent != 0 && (was || s.screen != .Page) && s.screen != .Trash && s.book.current == 0 { s.go(parent) }
+                s.rail_say("Moved to Trash", mut cmds)
+            }
+        }
+        .Workspace => {
+            s.rail.popup = .Workspace
+            cmds.focus(ui.Id.none())
+        }
+        .Appearance { mode } => {
+            s.rail.popup = .Closed
+            s.book.appearance = if mode == 1 { "light" } else if mode == 2 { "dark" } else { "system" }
+            s.touch()
+        }
+        .Drag { id, over } => { s.rail.drag = .Some((id, over)) }
+        .Drop => {
+            if s.rail.drag is .Some((id, over)) && over is .Some(to) { s.move_page(id, to, mut cmds) }
+            s.rail.drag = .None
+        }
+        .DragEnd => { s.rail.drag = .None }
+        .Find => {
+            if s.rail.palette.open {
+                s.rail.palette = Palette {}
+                cmds.focus(ui.Id.none())
+            } else { s.open_palette(mut cmds) }
+        }
+        .Query { text } => {
+            s.rail.palette.query = text.clone()
+            s.rail.palette.show(s.book)
+        }
+        .Step { down } => {
+            let n = s.rail.palette.hits.len()
+            if n > 0 {
+                let at = s.rail.palette.chosen
+                s.rail.palette.chosen = if down { (at + 1) % n } else { (at + n - 1) % n }
+                s.rail.palette.lines.reveal(s.rail.palette.chosen, hits_view(s.height))
+            }
+        }
+        .Enter => {
+            let at = s.rail.palette.chosen
+            if at < s.rail.palette.hits.len() {
+                let act = s.rail.palette.hits[at].act
+                s.run_act(act, mut cmds)
+            }
+        }
+        .Pick { act } => s.run_act(act, mut cmds)
+        .Tab { done } => {
+            s.rail.done = done
+            s.rail.ticked = []
+            s.rail.list.scroll = 0.0
+            s.refresh_rail()
+        }
+        .Tick { id, intro, line } => s.tick_task(id, intro, line)
+        .Restore { id } => { if s.change("restore", id, "", 0) { s.go(id) } }
+        .AskPurge { id } => {
+            let label = if s.book.info(id) is .Some(i) { i.label.clone() } else { "" }
+            s.rail.popup = .Purge { id, label }
+            cmds.focus(ui.Id.none())
+        }
+        .Purge => {
+            if s.rail.popup is .Purge { id, .. } {
+                s.rail.popup = .Closed
+                s.drafts.retain() { d => d.id != id }
+                let _ = s.change("purge", id, "", 0)
+            }
+        }
+        .ToastDone { n } => { if n == s.rail.toasts { s.rail.toast = "" } }
+    }
+}

@@ -1,0 +1,8 @@
+namespace surkh
+
+test "a script is read command by command" {
+    let got = read_script("click 10 20; type a\\;b \n key cmd+shift+z;wheel 1 2 -30")
+    assert got == .Ok([.Click { x: 10.0, y: 20.0, times: 1 }, .Type { text: "a;b " }, .Key { code: 122, mods: 3 }, .Wheel { x: 1.0, y: 2.0, dy: -30.0 }])
+    assert read_script("key cmd+left") == .Ok([.Key { code: 63234, mods: 1 }])
+    assert read_script("click 1") is .Err && read_script("jump") is .Err && read_script("key hyper+a") is .Err
+}

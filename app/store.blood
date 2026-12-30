@@ -1,0 +1,131 @@
+/// The workspace file and its dated backups.
+namespace surkh
+
+const FILE: str = "notebook.json"
+
+/// The data file: in `$SURKH_DIR`, or in Application Support.
+priv fn data_file() -> Result<str, str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("SURKH_DIR") is .Some(dir) { return .Ok("$dir/$FILE") }
+    let home = std.sys.Env.var_non_empty("HOME") ?? return .Err("there is no home folder")
+    .Ok("$home/Library/Application Support/Surkh/$FILE")
+}
+
+/// Reads a workspace from text, or nothing when it is not one.
+pub fn parse_book(source: str) -> Option<core.Book> {
+    // Any JSON object decodes; one without pages is something else, and saving over it would lose it.
+    if !source.trim().starts_with("{") || !source.contains("\"pages\"") { return .None }
+    let book = core.Book.load(source) ?? return .None
+    if !book.apply("load", 0, core.Change {}) { return .None }
+    .Some(move book)
+}
+
+priv fn read_book(path: str) -> Result<core.Book, str> needs { std.sys.Fs } {
+    let source = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read $path")
+        std.Malformed { .. } => return .Err("$path is not valid text")
+    }
+    match parse_book(source) { .Some(b) => .Ok(b.clone()), .None => .Err("$path is not a Surkh workspace. It was left as it is.") }
+}
+
+priv fn is_there(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.exists(path)?) } catch { std.sys.IoError { .. } => .Err("cannot look for $path") }
+}
+
+pub fn sample_book() -> core.Book { parse_book(sample_json()) ?? core.Book.empty() }
+
+/// The workspace to open, and the file to save it in; an empty path is never written. Without `file`, the app's own
+/// file is used. A first start writes it from the sample.
+pub fn open_book(sample: bool, file: str) -> Result<(core.Book, str), str> needs { std.sys.Fs, std.sys.Env } {
+    if sample { return .Ok((sample_book(), "")) }
+    let path = file.clone()
+    if path.is_empty() {
+        match data_file() {
+            .Ok(own) => path = own.clone()
+            .Err(why) => return .Err(why.clone())
+        }
+    }
+    match is_there(path) {
+        .Err(why) => return .Err(why.clone())
+        .Ok(there) => {
+            if there {
+                return match read_book(path) { .Ok(b) => .Ok((b.clone(), path.clone())), .Err(why) => .Err(why.clone()) }
+            }
+        }
+    }
+    let first = sample_book()
+    // Only the app's own file is made at once; a named file appears with the first change.
+    if file.is_empty() && !save_book(path, first, 0) { return .Err("cannot write $path") }
+    .Ok((move first, path.clone()))
+}
+
+/// The date of a time in milliseconds since 1970, as `2026-12-31`, in UTC.
+pub fn day_of(ms: u64) -> str {
+    // Howard Hinnant's civil-from-days, for days after 1970.
+    let z = ms / 86_400_000 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "$y-${if m < 10 { "0" } else { "" }}$m-${if d < 10 { "0" } else { "" }}$d"
+}
+
+/// Writes the workspace in one step. The first save of a day keeps what was there as `<file>.<day>.backup`.
+pub fn save_book(path: str, book: core.Book, ms: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let folder = std.path.parent(path) ?? "."
+        if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+        let backup = "$path.${day_of(ms)}.backup"
+        if std.sys.Fs.exists(path)? && !std.sys.Fs.exists(backup)? { std.sys.Fs.write_atomic(backup, std.sys.Fs.read(path)?.view_of())? }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(book.dump()).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The notebook's file as this run knows it, so that another run's writing is never written over.
+pub struct Notebook {
+    path: str = ""
+    /// What the file held when it was last read or written; nothing when there was none.
+    seen: Option<str> = .None
+}
+
+pub enum Saved {
+    Done
+    /// The file could not be written.
+    Failed
+    /// The file changed on disk since it was read, so this version went to the named file beside it.
+    Aside(str)
+}
+
+priv fn holds(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .Some("")
+    }
+}
+
+/// Call right after the file was read.
+pub fn Notebook.at(path: str) -> Notebook needs { std.sys.Fs } {
+    Notebook { path: path.clone(), seen: if path.is_empty() { .None } else { holds(path) } }
+}
+
+pub fn Notebook.save(mut n: Notebook, book: core.Book, ms: u64) -> Saved needs { std.sys.Fs } {
+    let changed = match holds(n.path) {
+        .Some(now) => !(n.seen is .Some(then) && then == now)
+        .None => false
+    }
+    if changed {
+        let aside = "${n.path}.other-window-${day_of(ms)}.json"
+        if !save_book(aside, book, ms) { return .Failed }
+        return .Aside(std.path.file_name(aside) ?? aside)
+    }
+    if !save_book(n.path, book, ms) { return .Failed }
+    n.seen = .Some(book.dump())
+    .Done
+}

@@ -1,0 +1,1014 @@
+/// Help with writing: the slash menu, page links, the formatting bar and the block handles. See `api.blood` for what
+/// it can ask and change, `write_blocks.blood` for moving blocks and `write_draw.blood` for how it looks.
+namespace surkh
+
+/// What an entry of the menu at the cursor does.
+@derive(Copy, Eq)
+pub enum Pick { Turn { shape: Shape }, NewPage, PageList, Database, Page { id: u64 } }
+
+/// `glyph`, when there is one, is drawn in the icon's place. `words` find the entry beside its name.
+pub struct WriteEntry { section: str, label: str, icon: kit.Icon, glyph: str = "", words: str = "", pick: Pick }
+
+/// The menu at the cursor. `at` is where what called it begins, `skip` how long that is: `/`, `@`, `[[` or nothing.
+/// What is typed after it filters the entries.
+pub struct Inline { pages: bool, at: u64, skip: u64, query: str = "", entries: Vec<WriteEntry> = [], chosen: u64 = 0 }
+
+@derive(Eq)
+pub enum PopKind {
+    /// The menu of the block that starts at `line`.
+    Block { line: u64 }
+    /// The kinds that the lines `from..=to` can be made into.
+    Turn { from: u64, to: u64 }
+    /// The address of a link over the bytes `low..high`; `url` is what it leads to now.
+    Link { low: u64, high: u64, url: str }
+}
+
+/// A menu with a field of its own, over the window.
+pub struct WritePopup { kind: PopKind, anchor: ui.Rect, typed: str = "", chosen: Option<u64> = .None }
+
+/// The block under the pointer: a block of the note on screen, and its lines.
+@derive(Copy)
+pub struct Hover { block: u64, first: u64, from: u64, to: u64 }
+
+/// The grip is held. `slot` is the line it would move before, with the indentation there, and `mark` where to show
+/// that in the main area.
+@derive(Copy)
+pub struct Grip { from: u64, to: u64, x: f32, y: f32, at_x: f32, at_y: f32, moved: bool, slot: Option<(u64, u64)>, mark: (f32, f32) }
+
+pub struct Write {
+    inline: Option<Inline> = .None
+    pop: Option<WritePopup> = .None
+    hover: Option<Hover> = .None
+    grip: Option<Grip> = .None
+    /// The next edit is a letter that may open a menu.
+    armed: bool = false
+    ticking: bool = false
+    /// What was chosen when an address was pasted over it.
+    pasting: Option<(u64, str)> = .None
+    /// What the chosen text is, for the formatting bar.
+    shape: Shape = .Text
+    lit: Vec<Fmt> = []
+    /// Every other page: id, name and icon, taken when a menu that lists them opens.
+    pages: Vec<(u64, str, str)> = []
+}
+
+@derive(Copy, Eq)
+pub enum BlockAct { TurnInto, Duplicate, Up, Down, Copy, CopyLink, Delete }
+
+@derive(Eq)
+pub enum WriteMsg {
+    /// Closes what is open over the text.
+    Close
+    /// Swallows a key while a menu is open.
+    Nothing
+    /// A letter that may open a menu.
+    Typed { text: str }
+    /// The menu at the cursor: move the lit entry, take one, light one.
+    Step { down: bool }
+    Choose { at: u64 }
+    Light { at: u64 }
+    Hover { block: u64 }
+    Unhover
+    Grab { x: f32, y: f32 }
+    Plus { above: bool }
+    Drag { x: f32, y: f32 }
+    Drop
+    CancelDrag
+    Tick
+    BlockMenu { x: f32, y: f32 }
+    Act { act: BlockAct }
+    TurnMenu
+    Turn { shape: Shape }
+    Format { mark: Fmt }
+    LinkField
+    LinkTo { url: str }
+    Unlink
+    OpenLink
+    /// The field of a popup: its new text, the arrows and Enter.
+    Field { text: str }
+    Arrow { down: bool }
+    Enter
+    Paste
+    Shift { up: bool }
+    Duplicate
+}
+
+priv fn write_msg(move msg: WriteMsg) -> Option<Msg> { .Some(.Write { msg: move msg }) }
+
+pub fn State.refresh_write(mut s: State) { s.write = Write {} }
+
+/// How far below the top of a block's box the middle of its first line of text is.
+priv fn State.first_line_middle(s: State, block: u64) -> f32 {
+    let r = s.pane.reader
+    let b = r.page.note.blocks.get_view(block) ?? return 12.0
+    let row = r.rows.find_index() { x => x.block == block } ?? return 12.0
+    let t = s.look.text
+    // A formula or a diagram is a picture at the top of its box.
+    if r.rows[row].extra.picture is .Some(_) { return r.rows[row].pad_top + t.body.line / 2.0 }
+    // What stands between the edge of the box and the words.
+    let (inset, line): (f32, f32) = match b.kind {
+        .Heading { level } => (0.0, s.look.heading(level).line)
+        .Code => (t.code.line, t.code.line)
+        .Table { .. } => (s.look.space.cell_y, t.table.line)
+        .Rule => (0.0, s.look.space.rule)
+        _ => (0.0, t.body.line)
+    }
+    r.rows[row].pad_top + inset + line / 2.0
+}
+
+/// The handle buttons, in the main area: the "+" and the grip.
+pub fn State.handles(s: State) -> Option<(ui.Rect, ui.Rect)> {
+    let h = s.write.hover ?? return .None
+    let box = s.block_rect(h.first) ?? return .None
+    let (col, _) = s.column()
+    let y = box.y - s.look.space.bar + (s.first_line_middle(h.first) - 12.0).floor()
+    // A narrow window leaves little room beside the column.
+    let (plus, grip): (f32, f32) = if col >= 52.0 { (24.0, 20.0) } else { (13.0, 13.0) }
+    let gx: f32 = col - grip - 4.0 + if col >= 52.0 { 0.0 } else { 3.0 }
+    .Some((ui.Rect { x: gx - plus, y, w: plus, h: 24.0 }, ui.Rect { x: gx, y, w: grip, h: 24.0 }))
+}
+
+priv fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// The lines of the note on screen that stand for the lines `from..=to`, as one box in window coordinates.
+pub fn State.lines_rect(s: State, l: Lines, from: u64, to: u64) -> Option<ui.Rect> {
+    let out: Option<ui.Rect> = .None
+    for i in 0..s.pane.reader.page.note.blocks.len() {
+        let line = l.line_of(s.block_range(i).0)
+        if line < from || line > to { continue }
+        let r = s.block_rect(i) ?? continue
+        out = .Some(match out {
+            .Some(o) => ui.Rect { x: std.num.min(o.x, r.x), y: o.y, w: std.num.max(o.w, r.w), h: r.y + r.h - o.y }
+            .None => r
+        })
+    }
+    out
+}
+
+/// A key pressed while the text has the keyboard. A message takes the key from the text.
+pub fn write_key(s: State, key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
+    if s.write.pop is .Some(_) { return if key is .Escape { write_msg(.Close) } else { write_msg(.Nothing) } }
+    if s.write.grip is .Some(_) && key is .Escape { return write_msg(.CancelDrag) }
+    if !s.pane.editing { return .None }
+    if s.write.inline is .Some(m) {
+        match key {
+            .Escape => return write_msg(.Close)
+            .Up if !mods.cmd && !m.entries.is_empty() => return write_msg(.Step { down: false })
+            .Down if !mods.cmd && !m.entries.is_empty() => return write_msg(.Step { down: true })
+            .Enter | .Tab if !mods.cmd && !m.entries.is_empty() => return write_msg(.Choose { at: m.chosen })
+            _ => ()
+        }
+    }
+    if !mods.cmd { return .None }
+    let (low, high) = s.selection()
+    let chosen = low != high
+    match key {
+        .Up if mods.shift => write_msg(.Shift { up: true })
+        .Down if mods.shift => write_msg(.Shift { up: false })
+        .Char { ch } => match std.text.lower(std.text.from_scalar(ch)) {
+            "d" if !mods.shift => write_msg(.Duplicate)
+            "k" if chosen => write_msg(.LinkField)
+            "v" if chosen => write_msg(.Paste)
+            "b" if chosen => write_msg(.Format { mark: .Bold })
+            "i" if chosen => write_msg(.Format { mark: .Italic })
+            "e" if chosen => write_msg(.Format { mark: .Code })
+            "u" if chosen => write_msg(.Format { mark: .Underline })
+            "x" if chosen && mods.shift => write_msg(.Format { mark: .Strike })
+            "h" if chosen && mods.shift => write_msg(.Format { mark: .Highlight })
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Letters typed while the text has the keyboard. A message takes them from the text.
+pub fn write_text(s: State, text: str) -> Option<Msg> {
+    if s.write.pop is .Some(_) { return write_msg(.Nothing) }
+    if s.pane.editing && (text == "/" || text == "@" || text == "[") { return write_msg(.Typed { text: text.clone() }) }
+    .None
+}
+
+/// A pointer event of the main area (`window_point(e)` says where). A message takes it from the text.
+pub fn write_pointer(s: State, e: ui.InputEvent) -> Option<Msg> {
+    let (wx, wy) = window_point(e)
+    let x = wx - s.side_width()
+    let y = wy - s.look.space.bar
+    let held = s.write.grip is .Some(_)
+    match e.kind {
+        .Down { .. } => {
+            if y < 0.0 { return .None }
+            if is_menu_click(e) {
+                let (col, width) = s.column()
+                if x >= col - 60.0 && x < col + width + 20.0 && s.block_at(wy) is .Some(_) { return write_msg(.BlockMenu { x: wx, y: wy }) }
+                return .None
+            }
+            if e.kind is .Down { button: .Left, .. } && s.handles() is .Some((plus, grip)) {
+                if inside(plus, x, y) { return write_msg(.Plus { above: e.mods.opt }) }
+                if inside(grip, x, y) { return write_msg(.Grab { x, y }) }
+            }
+            .None
+        }
+        .Move => {
+            if held { return write_msg(.Drag { x, y }) }
+            if s.pane.press.held { return .None }
+            let (col, width) = s.column()
+            let over: Option<BlockHit> = if y >= 0.0 && x >= col - 60.0 && x < col + width + 20.0 { s.block_at(wy) } else { .None }
+            let now: Option<u64> = if s.write.hover is .Some(h) { .Some(h.block) } else { .None }
+            match over {
+                .Some(hit) => if now == .Some(hit.block) { .None } else { write_msg(.Hover { block: hit.block }) }
+                .None => if now is .Some(_) { write_msg(.Unhover) } else { .None }
+            }
+        }
+        .Up { .. } => if held { write_msg(.Drop) } else { .None }
+        .Cancel => if held { write_msg(.CancelDrag) } else { .None }
+        .Leave => if !held && s.write.hover is .Some(_) { write_msg(.Unhover) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn boundary_back(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !text.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+/// Makes the page's text `want` as one step of undo, by replacing only what differs.
+priv fn State.rewrite(mut s: State, want: str) {
+    let old = s.text()
+    if old == want { return }
+    let least = std.num.min(old.len(), want.len())
+    let same: u64 = 0
+    while same < least && old.byte(same) == want.byte(same) { same += 1 }
+    same = boundary_back(old, same)
+    let tail: u64 = 0
+    while tail < least - same && old.byte(old.len() - 1 - tail) == want.byte(want.len() - 1 - tail) { tail += 1 }
+    while tail > 0 && !old.is_char_boundary(old.len() - tail) { tail -= 1 }
+    s.replace(same, old.len() - tail, want[same..want.len() - tail].clone())
+}
+
+/// The same, and then the cursor goes where it belongs, with the keyboard.
+priv fn State.write_edit(mut s: State, want: str, anchor: u64, caret: u64, mut cmds: ui.Cmds<Msg>) {
+    s.rewrite(want)
+    s.select(anchor, caret)
+    cmds.focus(s.note_field())
+    s.write.hover = .None
+    s.write_after_edit()
+}
+
+priv fn State.list_pages(mut s: State) {
+    let pages: Vec<(u64, str, str)> = []
+    for p in s.book.live() {
+        if p.id != s.book.current { pages.push((p.id, p.label.clone(), page_glyph(p.icon))) }
+    }
+    s.write.pages = move pages
+}
+
+priv fn squeezed(t: str) -> str { std.text.lower(t).replace(" ", "").replace("-", "") }
+
+priv fn finds(query: str, label: str, words: str) -> bool {
+    let q = squeezed(query)
+    q.is_empty() || squeezed(label).contains(q) || words.split(" ").find_index({ w => w.starts_with(q) }) is .Some(_)
+}
+
+priv fn block_entry(section: str, label: str, icon: kit.Icon, words: str, shape: Shape) -> WriteEntry {
+    WriteEntry { section: section.clone(), label: label.clone(), icon, words: words.clone(), pick: .Turn { shape } }
+}
+
+/// Every entry of the slash menu.
+priv fn State.slash_entries(s: State) -> Vec<WriteEntry> {
+    let out: Vec<WriteEntry> = [
+        block_entry("Basic blocks", "Text", .Type, "paragraph plain", .Text)
+        block_entry("Basic blocks", "Heading 1", .Heading1, "h1 title", .H1)
+        block_entry("Basic blocks", "Heading 2", .Heading2, "h2 subtitle", .H2)
+        block_entry("Basic blocks", "Heading 3", .Heading3, "h3", .H3)
+        block_entry("Basic blocks", "To-do list", .SquareCheck, "todo task checkbox", .Todo)
+        block_entry("Basic blocks", "Bulleted list", .List, "ul bullet", .Bullet)
+        block_entry("Basic blocks", "Numbered list", .ListOrdered, "ol number", .Number)
+        block_entry("Basic blocks", "Quote", .Quote, "citation", .Quote)
+        block_entry("Basic blocks", "Callout", .Lightbulb, "note tip warning", .Callout)
+        block_entry("Basic blocks", "Code", .Code, "snippet fence", .Code)
+        block_entry("Basic blocks", "Divider", .Minus, "hr rule line separator", .Divider)
+        block_entry("Advanced", "Table", .Columns3, "grid", .Table)
+        block_entry("Advanced", "Equation", .Sigma, "math latex formula tex", .Equation)
+        block_entry("Advanced", "Mermaid diagram", .ArrowUpDown, "chart graph flow", .Mermaid)
+        WriteEntry { section: "Pages", label: "New page", icon: .FilePlus2, words: "subpage child", pick: .NewPage }
+        WriteEntry { section: "Pages", label: "Link to page", icon: .Link, words: "mention", pick: .PageList }
+    ]
+    if s.book.info(s.book.current) is .Some(i) && i.table.is_empty() {
+        out.push(WriteEntry { section: "Pages", label: "Database", icon: .Table2, words: "table board", pick: .Database })
+    }
+    out
+}
+
+priv fn State.inline_entries(s: State, pages: bool, query: str) -> Vec<WriteEntry> {
+    let out: Vec<WriteEntry> = []
+    if pages {
+        // Titles that begin with what was typed come first.
+        for begins in [true, false] {
+            for p in s.write.pages {
+                if !finds(query, p.1, "") || squeezed(p.1).starts_with(squeezed(query)) != begins { continue }
+                out.push(WriteEntry { section: "Link to page", label: p.1.clone(), icon: .FileText, glyph: p.2.clone(), pick: .Page { id: p.0 } })
+            }
+        }
+    } else {
+        for e in move s.slash_entries() { if finds(query, e.label, e.words) { out.push(move e) } }
+    }
+    out
+}
+
+priv fn State.open_inline(mut s: State, pages: bool, at: u64, skip: u64) {
+    if pages { s.list_pages() }
+    let entries = s.inline_entries(pages, "")
+    s.write.inline = .Some(Inline { pages, at, skip, entries: move entries })
+    s.write.hover = .None
+}
+
+/// Opens a menu if the letter just typed asks for one.
+priv fn State.try_trigger(mut s: State) {
+    let (low, high) = s.selection()
+    if low != high || high == 0 { return }
+    let text = s.text()
+    let l = Lines.around(text, high)
+    let u = unit_at(l, l.line_of(high))
+    if u.cls == .Fence || u.cls == .Math { return }
+    let before = text[0..boundary_back(text, high - 1)].clone()
+    let last = text.byte(high - 1)
+    // At the start of a line, of its words, or after a space.
+    let apart = before.is_empty() || before.ends_with(" ") || before.ends_with("\n") || before.ends_with("|") || before.ends_with("> ")
+    if last == '/' && apart { s.open_inline(false, high - 1, 1) }
+    else if last == '@' && apart { s.open_inline(true, high - 1, 1) }
+    else if last == '[' && before.ends_with("[") { s.open_inline(true, high - 2, 2) }
+}
+
+/// Follows what was typed after the menu's opening, or closes the menu when the cursor left it.
+priv fn State.follow_inline(mut s: State) {
+    let .Some(m) = s.write.inline else { return }
+    let (at, skip, pages, was) = (m.at, m.skip, m.pages, m.query.clone())
+    let (low, high) = s.selection()
+    let text = s.text()
+    let fits = low == high && s.pane.editing && high >= at + skip && high <= text.len() && high - at < 48
+    let opened = fits && (skip == 0 || (at < text.len() && (text.byte(at) == '/' || text.byte(at) == '@' || text.byte(at) == '[')))
+    if !opened || !text.is_char_boundary(at) {
+        s.write.inline = .None
+        return
+    }
+    let query = text[at + skip..high].clone()
+    if query.contains("\n") || query.starts_with(" ") {
+        s.write.inline = .None
+        return
+    }
+    if query == was { return }
+    let entries = s.inline_entries(pages, query)
+    // Words that match nothing are words of the page.
+    if entries.is_empty() && query.ends_with(" ") {
+        s.write.inline = .None
+        return
+    }
+    if s.write.inline is .Some(_) {
+                let n = s.write.inline.clone() ?? return
+        n.query = query.clone()
+        n.entries = move entries
+        n.chosen = 0
+        s.write.inline = .Some(move n)
+    }
+}
+
+/// Puts a page's link over the bytes `from..to`.
+priv fn State.put_link(mut s: State, from: u64, to: u64, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let title = link_words(s.book.title(id))
+    let link = "[${if title.is_empty() { "Untitled" } else { title.clone() }}](#$id)"
+    let text = s.text()
+    let end = from + link.len()
+    s.write_edit("${text[0..from]}$link${text[to..]}", end, end, mut cmds)
+}
+
+priv fn State.write_choose(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(m) = s.write.inline else { return }
+    let from = m.at
+    let e = m.entries.get_view(at) ?? return
+    let pick = e.pick
+    let (_, caret) = s.selection()
+    s.write.inline = .None
+    let text = s.text()
+    if caret < from || caret > text.len() { return }
+    // What called the menu goes away.
+    let without = "${text[0..from]}${text[caret..]}"
+    match pick {
+        .Page { id } => s.put_link(from, caret, id, mut cmds)
+        .Turn { shape } => {
+            let l = Lines.around(without, from)
+            let line = l.line_of(from)
+            let empty = l.rows[line].trim_view().is_empty()
+            // An empty line is text already.
+            if shape == .Text && empty {
+                s.write_edit(without, from, from, mut cmds)
+            } else {
+                let (want, pos) = turned_line(move l, line, shape)
+                // A new table's first heading is a placeholder: typing replaces it.
+                let anchor = if shape == .Table && empty { pos - std.num.min(pos, "Column".len()) } else { pos }
+                s.write_edit(want, anchor, pos, mut cmds)
+            }
+        }
+        .PageList => {
+            s.write_edit(without, from, from, mut cmds)
+            s.open_inline(true, from, 0)
+        }
+        .Database => {
+            s.write_edit(without, from, from, mut cmds)
+            s.flush_draft()
+            if s.book.apply("database", s.book.current, core.Change { value: "Database", now: s.wall_ms }) { s.touch() }
+        }
+        .NewPage => {
+            let here = s.book.current
+            let id = s.book.next_id()
+            s.flush_draft()
+            if !s.book.apply("create", here, core.Change { now: s.wall_ms }) { return }
+            let link = "[Untitled](#$id)"
+            s.write_edit("${text[0..from]}$link${text[caret..]}", from + link.len(), from + link.len(), mut cmds)
+            s.touch()
+            s.go(id)
+        }
+    }
+}
+
+/// The text with line `line` made into `shape`, and where the cursor goes. A line in a quote stays in it.
+pub fn turned_line(move l: Lines, line: u64, shape: Shape) -> (str, u64) {
+    let row = l.rows[line].clone()
+    let callout = shape_of(row) == .Callout
+    if class_of(row) == .Quote && !callout && shape != .Quote && shape != .Callout {
+        let words = row.trim().strip_prefix(">") ?? ""
+        let inner = Lines.of((words.strip_prefix(" ") ?? words).clone())
+        let (at, col) = convert(mut inner, 0, 0, shape)
+        for i in 0..inner.rows.len() { inner.rows[i] = "> ${inner.rows[i]}" }
+        l.rows[line] = inner.rows[0].clone()
+        for i in 1..inner.rows.len() {
+            try { l.rows.insert(line + i, inner.rows[i].clone())? } catch { std.NotFound { .. } => break }
+        }
+        let pos = l.start(line + at) + 2 + col
+        return (l.text(), pos)
+    }
+    let u = unit_at(l, line)
+    // A list item takes its nested lines along; code, formulas and callouts turn whole.
+    let whole = u.from == line && (u.cls == .List || u.cls == .Fence || u.cls == .Math || callout)
+    let to = if whole { u.to } else { line }
+    let (at, col) = convert(mut l, line, to, shape)
+    let pos = l.start(at) + col
+    (l.text(), pos)
+}
+
+/// The lines that a keyboard command works on: the blocks under the cursor or the choice.
+priv fn chosen_lines(l: Lines, low: u64, high: u64) -> (u64, u64) {
+    let first = unit_at(l, l.line_of(low))
+    let end = if high > low { high - 1 } else { high }
+    let last = unit_at(l, l.line_of(end))
+    (first.from, std.num.max(first.to, last.to))
+}
+
+/// Where the block `from..=to` goes one step up or down: the line to go before, and the indentation there.
+pub fn step_slot(l: Lines, from: u64, to: u64, up: bool) -> Option<(u64, u64)> {
+    let units = units_of(l)
+    let depth = indent_of(l.rows[from])
+    if up {
+        let found: Option<(u64, u64)> = .None
+        for u in units { if u.from < from && u.indent <= depth && u.to < from { found = .Some((u.from, u.indent)) } }
+        // The first of a list's nested items goes above the item that inside it.
+        for u in units {
+            if u.from < from && u.to >= from && u.indent < depth && (found is .None || u.from >= (found ?? (0, 0)).0) { found = .Some((u.from, u.indent)) }
+        }
+        return found
+    }
+    for u in units { if u.from > to { return .Some((u.to + 1, u.indent)) } }
+    .None
+}
+
+priv fn State.shift_block(mut s: State, from: u64, to: u64, up: bool, mut cmds: ui.Cmds<Msg>) {
+    let (low, high) = s.selection()
+    let l = Lines.around(s.text(), low)
+    let (slot, depth) = step_slot(l, from, to, up) ?? return
+    let a = low - std.num.min(low, l.start(from))
+    let b = high - std.num.min(high, l.start(from))
+    let now = move_lines(mut l, from, to, slot, depth)
+    let base = l.start(now)
+    let want = l.text()
+    s.write_edit(want, std.num.min(base + a, want.len()), std.num.min(base + b, want.len()), mut cmds)
+}
+
+priv fn State.duplicate_block(mut s: State, from: u64, to: u64, mut cmds: ui.Cmds<Msg>) {
+    let (low, _) = s.selection()
+    let l = Lines.around(s.text(), low)
+    let a = low - std.num.min(low, l.start(from))
+    let now = duplicate_lines(mut l, from, to)
+    let at = l.start(now) + std.num.min(a, l.rows[now].len())
+    let want = l.text()
+    s.write_edit(want, std.num.min(at, want.len()), std.num.min(at, want.len()), mut cmds)
+}
+
+/// The first web or page address of a line.
+priv fn first_link(line: str) -> Option<str> {
+    for f in spans_of(line) { if f.mark == .Link { return .Some(line[f.end + 2..f.to - 1].clone()) } }
+    .None
+}
+
+priv fn State.clip(mut s: State, text: str) {
+    // Scripts keep a clipboard of their own.
+    if s.own_clipboard is .Some(_) { s.own_clipboard = .Some(text.clone()) } else { s.errands.clip = .Some(text.clone()) }
+}
+
+priv fn State.act(mut s: State, line: u64, act: BlockAct, mut cmds: ui.Cmds<Msg>) {
+    let l = Lines.of(s.text())
+    if line >= l.rows.len() { return }
+    let u = unit_at(l, line)
+    match act {
+        .TurnInto => {
+            if s.write.pop is .Some(_) {
+                let p = s.write.pop.clone() ?? return
+                p.kind = .Turn { from: u.from, to: u.to }
+                p.typed = ""
+                p.chosen = .Some(0)
+                s.write.pop = .Some(move p)
+                cmds.focus(kit.filter_id(ui.key("root"), MENU))
+            }
+            return
+        }
+        .Duplicate => s.duplicate_block(u.from, u.to, mut cmds)
+        .Up => s.shift_block(u.from, u.to, true, mut cmds)
+        .Down => s.shift_block(u.from, u.to, false, mut cmds)
+        .Copy => s.clip(Lines { rows: [l.rows[i].clone() for i in u.from..=u.to], eol: l.eol.clone(), tail: false }.text())
+        .CopyLink => { if first_link(l.rows[u.from]) is .Some(url) { s.clip(url) } }
+        .Delete => {
+            let at = delete_lines(mut l, u.from, u.to)
+            let pos = l.start(at)
+            let want = l.text()
+            s.write_edit(want, std.num.min(pos, want.len()), std.num.min(pos, want.len()), mut cmds)
+        }
+    }
+    s.close_pop(mut cmds)
+}
+
+/// Turns the lines `from..=to` into `shape`: one block with its nested lines, or each of several.
+pub fn turn_range(mut l: Lines, from: u64, to: u64, shape: Shape) -> (u64, u64) {
+    let inside: Vec<Unit> = [u for u in units_of(l) if u.from >= from && u.to <= to]
+    let one = inside.is_empty() || (inside[0].from == from && inside[0].to == to)
+    if one { return convert(mut l, from, to, shape) }
+    if shape == .Quote || shape == .Callout || shape == .Code { return wrap_range(mut l, from, to, shape) }
+    let last: (u64, u64) = (from, 0)
+    // From the bottom up, so that the lines above keep their numbers.
+    let k = inside.len()
+    let done = to + 1
+    while k > 0 {
+        k -= 1
+        let u = inside[k]
+        if u.cls == .Table || u.cls == .Rule || u.from >= done { continue }
+        if u.cls == .List && u.to > u.from && inside.find_index({ o => o.from == u.from + 1 }) is .Some(_) {
+            let was = l.rows.len()
+            let (at, col) = convert(mut l, u.from, u.from, shape)
+            if last.0 == from && last.1 == 0 { last = (at, col) } else { last.0 = std.num.max(last.0, was) - was + l.rows.len() }
+        } else {
+            let was = l.rows.len()
+            let (at, col) = convert(mut l, u.from, u.to, shape)
+            if last.0 == from && last.1 == 0 { last = (at, col) } else { last.0 = std.num.max(last.0 + l.rows.len(), was) - was }
+        }
+        done = u.from
+    }
+    (std.num.min(last.0, l.rows.len() - 1), std.num.min(last.1, l.rows[std.num.min(last.0, l.rows.len() - 1)].len()))
+}
+
+priv fn State.turn_into(mut s: State, from: u64, to: u64, shape: Shape, mut cmds: ui.Cmds<Msg>) {
+    let l = Lines.of(s.text())
+    if to >= l.rows.len() { return }
+    let (at, col) = turn_range(mut l, from, to, shape)
+    let pos = l.start(at) + col
+    let want = l.text()
+    s.write_edit(want, std.num.min(pos, want.len()), std.num.min(pos, want.len()), mut cmds)
+}
+
+priv fn State.close_pop(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.write.pop is .Some(_) {
+        s.write.pop = .None
+        cmds.focus(s.note_field())
+    }
+}
+
+/// The chosen text's boxes as one, in window coordinates.
+pub fn State.chosen_rect(s: State) -> Option<ui.Rect> {
+    let rects = s.selection_rects()
+    if rects.is_empty() { return .None }
+    let out = rects[0]
+    for r in rects {
+        let right = std.num.max(out.x + out.w, r.x + r.w)
+        let bottom = std.num.max(out.y + out.h, r.y + r.h)
+        out = ui.Rect { x: std.num.min(out.x, r.x), y: std.num.min(out.y, r.y), w: 0.0, h: 0.0 }
+        out.w = right - out.x
+        out.h = bottom - out.y
+    }
+    .Some(out)
+}
+
+priv fn State.write_open(mut s: State, move kind: PopKind, anchor: ui.Rect, typed: str, mut cmds: ui.Cmds<Msg>) {
+    s.write.pop = .Some(WritePopup { kind: move kind, anchor, typed: typed.clone() })
+    s.write.inline = .None
+    let items = s.pop_items()
+    if s.write.pop is .Some(_) {
+                let p = s.write.pop.clone() ?? return
+        p.chosen = kit.next_item(items, .None, true)
+        s.write.pop = .Some(move p)
+    }
+    cmds.focus(kit.filter_id(ui.key("root"), MENU))
+}
+
+/// The name under which a popup's menu is drawn.
+pub const MENU: str = "wmenu"
+
+priv fn choice(text: str, icon: kit.Icon, hint: str, move msg: WriteMsg) -> kit.Item<Msg> {
+    kit.Item { text: text.clone(), icon: .Some(icon), hint: hint.clone(), msg: .Some(.Write { msg: move msg }) }
+}
+
+pub fn shape_name(shape: Shape) -> str {
+    match shape {
+        .Text => "Text", .H1 => "Heading 1", .H2 => "Heading 2", .H3 => "Heading 3", .Todo => "To-do list", .Bullet => "Bulleted list"
+        .Number => "Numbered list", .Quote => "Quote", .Callout => "Callout", .Code => "Code", .Divider => "Divider", .Table => "Table"
+        .Equation => "Equation", .Mermaid => "Mermaid diagram"
+    }
+}
+
+const TURNS: [(Shape, kit.Icon); 10] = [
+    (.Text, .Type), (.H1, .Heading1), (.H2, .Heading2), (.H3, .Heading3), (.Todo, .SquareCheck), (.Bullet, .List),
+    (.Number, .ListOrdered), (.Quote, .Quote), (.Callout, .Lightbulb), (.Code, .Code),
+]
+
+/// The lines of the popup's menu, for the draft as it is.
+pub fn State.pop_items(s: State) -> Vec<kit.Item<Msg>> {
+    let out: Vec<kit.Item<Msg>> = []
+    let .Some(p) = s.write.pop else { return out }
+    match p.kind {
+        .Block { line } => {
+            let l = Lines.of(s.text())
+            if line >= l.rows.len() { return out }
+            let u = unit_at(l, line)
+            let turns = u.cls != .Table && u.cls != .Rule && u.cls != .Blank
+            if turns { out.push(choice("Turn into", .Type, "›", .Act { act: .TurnInto })) }
+            out.push(choice("Duplicate", .Copy, "⌘D", .Act { act: .Duplicate }))
+            out.push(choice("Move up", .ArrowUp, "⇧⌘↑", .Act { act: .Up }))
+            out.push(choice("Move down", .ArrowDown, "⇧⌘↓", .Act { act: .Down }))
+            out.push(choice("Copy", .FileText, "", .Act { act: .Copy }))
+            if first_link(l.rows[u.from]) is .Some(_) { out.push(choice("Copy link", .Link, "", .Act { act: .CopyLink })) }
+            let delete = choice("Delete", .Trash2, "", .Act { act: .Delete })
+            delete.danger = true
+            if p.typed.is_empty() {
+                out.push(kit.separator())
+                out.push(move delete)
+            } else {
+                out.push(move delete)
+                out.retain { i => finds(p.typed, i.text, "") }
+            }
+        }
+        .Turn { from, .. } => {
+            let l = Lines.of(s.text())
+            if from >= l.rows.len() { return out }
+            let now = shape_of(l.rows[from])
+            for (shape, icon) in TURNS {
+                if !finds(p.typed, shape_name(shape), "") { continue }
+                let item = choice(shape_name(shape), icon, "", .Turn { shape })
+                item.checked = shape == now
+                out.push(move item)
+            }
+        }
+        .Link { url, .. } => {
+            let untouched = p.typed == url
+            let address = as_address(p.typed)
+            if address is .Some(a) && !untouched { out.push(choice("Link to $a", .Link, "↵", .LinkTo { url: a.clone() })) }
+            if !url.is_empty() {
+                out.push(choice("Open link", .ArrowUpRight, "", .OpenLink))
+                out.push(choice("Remove link", .X, "", .Unlink))
+            }
+            let any = false
+            for page in s.write.pages {
+                if !untouched && !finds(p.typed, page.1, "") { continue }
+                if !any { out.push(kit.heading("Link to page")) }
+                any = true
+                out.push(choice(page.1, .FileText, "", .LinkTo { url: "#${page.0}" }))
+            }
+        }
+    }
+    if out.is_empty() { out.push(kit.Item { text: "No results", disabled: true }) }
+    out
+}
+
+priv fn State.link_field(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let (low, high) = s.selection()
+    if low == high { return }
+    let anchor = s.chosen_rect() ?? return
+    let url = if link_at(s.text(), low, high) is .Some(f) { f.url.clone() } else { "" }
+    s.list_pages()
+    s.write_open(.Link { low, high, url: url.clone() }, anchor, url, mut cmds)
+}
+
+/// Links the bytes `low..high` to `url`, or changes where the link there leads; an empty `url` takes it away.
+pub fn linked(text: str, low: u64, high: u64, url: str) -> (str, u64, u64) {
+    if link_at(text, low, high) is .Some(f) {
+        let new = if url.is_empty() { f.label.clone() } else { "[${f.label}]($url)" }
+        let from = if url.is_empty() { f.from } else { f.from + 1 }
+        return ("${text[0..f.from]}$new${text[f.to..]}", from, from + f.label.len())
+    }
+    if url.is_empty() { return (text.clone(), low, high) }
+    let l = Lines.of(text)
+    let parts = chosen_parts(l, low, high)
+    if parts.is_empty() { return (text.clone(), low, high) }
+    let (i, a, b) = parts[0]
+    let base = l.start(i)
+    let (from, to) = (base + a, base + b)
+    let label = link_words(text[from..to].clone())
+    ("${text[0..from]}[$label]($url)${text[to..]}", from + 1, from + 1 + label.len())
+}
+
+priv fn State.set_link(mut s: State, url: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(p) = s.write.pop else { return }
+    let .Link { low, high, .. } = p.kind else { return }
+    let (want, from, to) = linked(s.text(), low, high, url)
+    s.close_pop(mut cmds)
+    s.write_edit(want, from, to, mut cmds)
+}
+
+priv fn State.hover_over(mut s: State, block: u64) {
+    let l = Lines.of(s.text())
+    let start = s.block_range(block).0
+    let u = unit_at(l, l.line_of(start))
+    // The handles stand beside the first row of the whole block.
+    let first = block
+    while first > 0 && l.line_of(s.block_range(first - 1).0) >= u.from { first -= 1 }
+    s.write.hover = .Some(Hover { block, first, from: u.from, to: u.to })
+}
+
+/// The last block that starts on a line before `line`, and the first that starts on it or behind.
+priv fn State.blocks_around(s: State, l: Lines, line: u64) -> (Option<ui.Rect>, Option<ui.Rect>) {
+    let above: Option<ui.Rect> = .None
+    for i in 0..s.pane.reader.page.note.blocks.len() {
+        let r = s.block_rect(i) ?? continue
+        if l.line_of(s.block_range(i).0) >= line { return (above, .Some(r)) }
+        above = .Some(r)
+    }
+    (above, .None)
+}
+
+/// Where the held block would go for a pointer at `x`, `y` of the main area.
+priv fn State.aim(mut s: State, x: f32, y: f32) {
+    let .Some(g) = s.write.grip else { return }
+    let moved = g.moved || std.f32.abs(x - g.x) >= 4.0 || std.f32.abs(y - g.y) >= 4.0
+    g.at_x = x
+    g.at_y = y
+    g.moved = moved
+    g.slot = .None
+    s.write.grip = .Some(g)
+    if !moved { return }
+    let (col, width) = s.column()
+    let view = s.view_height()
+    if x < col - 80.0 || x > col + width + 60.0 || y < -20.0 || y > view + 20.0 { return }
+    let l = Lines.of(s.text())
+    let wy = std.num.clamp(y, 1.0, view - 1.0) + s.look.space.bar
+    let slot: u64 = l.rows.len()
+    if s.block_at(wy) is .Some(hit) {
+        let line = l.line_of(s.block_range(hit.block).0)
+        let u = unit_at(l, line)
+        let whole = u.cls != .List
+        let r = if whole { s.lines_rect(l, u.from, u.to) } else { s.block_rect(hit.block) }
+        let box = r ?? return
+        slot = if wy < box.y + box.h / 2.0 { u.from } else if u.cls == .List && u.to > u.from && line == u.from { u.from + 1 } else { u.to + 1 }
+    } else if wy < s.look.space.bar + view / 2.0 && s.blocks_around(l, 0).1 is .Some(r) && wy < r.y {
+        slot = 0
+    }
+    if !can_move(g.from, g.to, slot) { return }
+    // A list item lines up with what it lands between.
+    let depth: u64 = if slot < l.rows.len() && class_of(l.rows[slot]) == .List { indent_of(l.rows[slot]) }
+        else if slot > 0 && class_of(l.rows[slot - 1]) == .List { indent_of(l.rows[slot - 1]) }
+        else { 0 }
+    let (above, below) = s.blocks_around(l, slot)
+    let at = match (above, below) {
+        (.Some(a), .Some(b)) => (a.y + a.h + b.y) / 2.0
+        (.Some(a), .None) => a.y + a.h + 4.0
+        (.None, .Some(b)) => b.y - 4.0
+        (.None, .None) => return
+    }
+    g.slot = .Some((slot, depth))
+    g.mark = (col + (depth / 2).to_f32() * s.look.space.list_indent, at - s.look.space.bar)
+    s.write.grip = .Some(g)
+}
+
+/// How near the top or bottom edge a held block scrolls the page.
+const WRITE_EDGE: f32 = 44.0
+const TICK_MS: i64 = 16
+
+/// Scrolls while a held block is near an edge, and asks to be called again.
+priv fn State.edge_scroll(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(g) = s.write.grip else { return }
+    if !g.moved { return }
+    let view = s.view_height()
+    let by = if g.at_y < WRITE_EDGE { g.at_y - WRITE_EDGE } else if g.at_y > view - WRITE_EDGE { g.at_y - view + WRITE_EDGE } else { 0.0 }
+    if by == 0.0 { return }
+    let was = s.pane.reader.list.offset()
+    let _ = s.pane.reader.list.scroll_by(std.num.clamp(by / 3.0, -14.0, 14.0))
+    if s.pane.reader.list.offset() == was { return }
+    if !s.write.ticking {
+        s.write.ticking = true
+        cmds.after(std.time.millis(TICK_MS), .Write { msg: .Tick })
+    }
+}
+
+priv fn State.drop_block(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(g) = s.write.grip else { return }
+    s.write.grip = .None
+    if !g.moved {
+        if s.handles() is .Some((_, grip)) {
+            let anchor = ui.Rect { x: grip.x + s.side_width(), y: grip.y + s.look.space.bar, w: grip.w, h: grip.h }
+            s.write_open(.Block { line: g.from }, anchor, "", mut cmds)
+        }
+        return
+    }
+    let (slot, depth) = g.slot ?? return
+    let l = Lines.of(s.text())
+    if g.to >= l.rows.len() { return }
+    let now = move_lines(mut l, g.from, g.to, slot, depth)
+    let pos = l.start(now) + l.rows[now].len()
+    let want = l.text()
+    s.write_edit(want, std.num.min(pos, want.len()), std.num.min(pos, want.len()), mut cmds)
+}
+
+pub fn State.on_write(mut s: State, move msg: WriteMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Close => {
+            s.write.inline = .None
+            s.close_pop(mut cmds)
+        }
+        .Nothing => ()
+        .Typed { text } => {
+            s.write.armed = true
+            s.ops.push(.Type { text: text.clone() })
+        }
+        .Step { down } => {
+            if s.write.inline is .Some(i) && !i.entries.is_empty() {
+                let m = s.write.inline.clone() ?? return
+                let n = m.entries.len()
+                m.chosen = if down { (m.chosen + 1) % n } else { (m.chosen + n - 1) % n }
+                s.write.inline = .Some(move m)
+            }
+        }
+        .Light { at } => {
+            if s.write.inline is .Some(_) {
+                let m = s.write.inline.clone() ?? return
+                m.chosen = at
+                s.write.inline = .Some(move m)
+            }
+        }
+        .Choose { at } => s.write_choose(at, mut cmds)
+        .Hover { block } => { if s.write.pop is .None && s.write.inline is .None { s.hover_over(block) } }
+        // An open menu keeps its grip where it is.
+        .Unhover => { if s.write.pop is .None { s.write.hover = .None } }
+        .Grab { x, y } => {
+            if s.write.hover is .Some(h) {
+                s.write.inline = .None
+                s.write.grip = .Some(Grip { from: h.from, to: h.to, x, y, at_x: x, at_y: y, moved: false, slot: .None, mark: (0.0, 0.0) })
+                cmds.focus(s.note_field())
+            }
+        }
+        .Plus { above } => {
+            if s.write.hover is .Some(h) {
+                let l = Lines.of(s.text())
+                if h.to >= l.rows.len() { return }
+                let at = open_line(mut l, h.from, h.to, above)
+                let pos = l.start(at)
+                let want = l.text()
+                s.write_edit(want, std.num.min(pos, want.len()), std.num.min(pos, want.len()), mut cmds)
+                s.open_inline(false, std.num.min(pos, want.len()), 0)
+            }
+        }
+        .Drag { x, y } => {
+            s.aim(x, y)
+            s.edge_scroll(mut cmds)
+            // The rows may have moved under the pointer.
+            s.aim(x, y)
+        }
+        .Tick => {
+            s.write.ticking = false
+            s.edge_scroll(mut cmds)
+            if s.write.grip is .Some(g) { s.aim(g.at_x, g.at_y) }
+        }
+        .Drop => s.drop_block(mut cmds)
+        .CancelDrag => { s.write.grip = .None }
+        .BlockMenu { x, y } => {
+            if s.block_at(y) is .Some(hit) {
+                s.hover_over(hit.block)
+                if s.write.hover is .Some(h) { s.write_open(.Block { line: h.from }, ui.Rect { x, y, w: 1.0, h: 1.0 }, "", mut cmds) }
+            }
+        }
+        .Act { act } => {
+            if s.write.pop is .Some(p) && p.kind is .Block { line } { s.act(line, act, mut cmds) }
+        }
+        .TurnMenu => {
+            let l = Lines.of(s.text())
+            let (low, high) = s.selection()
+            let (from, to) = chosen_lines(l, low, high)
+            if s.chosen_rect() is .Some(r) { s.write_open(.Turn { from, to }, r, "", mut cmds) }
+        }
+        .Turn { shape } => {
+            if s.write.pop is .Some(p) && p.kind is .Turn { from, to } {
+                s.close_pop(mut cmds)
+                s.turn_into(from, to, shape, mut cmds)
+            }
+        }
+        .Format { mark } => {
+            let (low, high) = s.selection()
+            let done = toggle_mark(s.text(), low, high, mark)
+            s.write_edit(done.text, done.from, done.to, mut cmds)
+        }
+        .LinkField => s.link_field(mut cmds)
+        .LinkTo { url } => s.set_link(url, mut cmds)
+        .Unlink => s.set_link("", mut cmds)
+        .OpenLink => {
+            if s.write.pop is .Some(p) && p.kind is .Link { url, .. } {
+                let to = url.clone()
+                s.close_pop(mut cmds)
+                if to.starts_with("#") { if page_of(to) is .Some(id) { s.go(id) } } else { s.errands.url = to }
+            }
+        }
+        .Field { text } => {
+            if s.write.pop is .Some(_) {
+                let p = s.write.pop.clone() ?? return
+                p.typed = text.clone()
+                s.write.pop = .Some(move p)
+                let items = s.pop_items()
+                if s.write.pop is .Some(_) {
+                let q = s.write.pop.clone() ?? return
+                    q.chosen = kit.next_item(items, .None, true)
+                    s.write.pop = .Some(move q)
+                }
+            }
+        }
+        .Arrow { down } => {
+            let items = s.pop_items()
+            if s.write.pop is .Some(_) {
+                let p = s.write.pop.clone() ?? return
+                p.chosen = kit.next_item(items, p.chosen, down)
+                s.write.pop = .Some(move p)
+            }
+        }
+        .Enter => {
+            let items = s.pop_items()
+            let at: Option<u64> = if s.write.pop is .Some(p) { p.chosen } else { .None }
+            if at is .Some(i) && i < items.len() && items[i].msg is .Some(m) && m is .Write { msg: inner } { s.on_write(inner.clone(), mut cmds) }
+        }
+        .Paste => {
+            let (low, high) = s.selection()
+            let text = s.text()
+            s.write.pasting = .Some((low, text[low..high].clone()))
+            s.ops.push(.Paste)
+        }
+        .Shift { up } => {
+            let (low, high) = s.selection()
+            let l = Lines.around(s.text(), low)
+            let (from, to) = chosen_lines(l, low, high)
+            s.shift_block(from, to, up, mut cmds)
+        }
+        .Duplicate => {
+            let (low, high) = s.selection()
+            let l = Lines.around(s.text(), low)
+            let (from, to) = chosen_lines(l, low, high)
+            s.duplicate_block(from, to, mut cmds)
+        }
+    }
+}
+
+/// Called after keys or the pointer changed the text or moved the cursor, with the rows laid out.
+pub fn State.write_after_edit(mut s: State) {
+    s.write.hover = .None
+    let held = s.write.pasting.clone()
+    if held is .Some((low, words)) {
+        s.write.pasting = .None
+        let (_, caret) = s.selection()
+        let text = s.text()
+        // An address pasted over words makes them a link to it.
+        if caret > low && caret <= text.len() && is_url(text[low..caret].clone()) && !words.contains("\n") && !is_url(words) && !words.is_empty() {
+            let link = "[${link_words(words)}](${text[low..caret]})"
+            s.rewrite("${text[0..low]}$link${text[caret..]}")
+            s.select(low + link.len(), low + link.len())
+        }
+    }
+    let armed = s.write.armed
+    s.write.armed = false
+    if armed && s.pane.editing && (s.write.inline is .None || s.write.inline is .Some(m) && m.query.is_empty() && m.skip == 0) { s.try_trigger() }
+    else { s.follow_inline() }
+    let (low, high) = s.selection()
+    s.write.lit = []
+    if low == high { return }
+    let l = Lines.of(s.text())
+    s.write.shape = shape_of(l.rows[l.line_of(low)])
+    let parts = chosen_parts(l, low, high)
+    if parts.is_empty() { return }
+    for mark in MARKS {
+        let on = true
+        for p in parts { if !is_on(l.rows[p.0], p.1, p.2, mark) { on = false } }
+        if on { s.write.lit.push(mark) }
+    }
+    if link_at(s.text(), low, high) is .Some(_) { s.write.lit.push(.Link) }
+}
+
+/// The buttons of the formatting bar, without the link.
+pub const MARKS: [Fmt; 6] = [.Bold, .Italic, .Underline, .Strike, .Code, .Highlight]

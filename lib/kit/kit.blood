@@ -1,0 +1,63 @@
+/// The controls every screen shares. Each takes what it shows as values, keeps nothing, and sends the message
+/// it is given. Marks (`label`, `pill`, `tag`, `keycap`, `avatar`, `divider`) are painted on the open row, column
+/// or stack and must come before its child nodes; everything else is a child node.
+namespace kit
+
+/// The colours and fonts a control is drawn with.
+@derive(Eq)
+pub struct Look {
+    paper: ui.Color
+    /// The sidebar and other quiet grounds.
+    panel: ui.Color
+    /// Menus, dialogs, cards and fields.
+    surface: ui.Color
+    ink: ui.Color
+    soft: ui.Color
+    muted: ui.Color
+    line: ui.Color
+    hover: ui.Color
+    accent: ui.Color
+    on_accent: ui.Color
+    /// The ground of the selected row.
+    light: ui.Color
+    /// The shadow under what floats. Only its alpha is used.
+    shadow: ui.Color
+    /// Font slots.
+    body: u8
+    bold: u8
+    code: u8
+    /// Chooses the dark set of tints.
+    dark: bool
+}
+
+/// The accent as letters: in the dark look it is lifted, to be read on a dark ground.
+pub fn accent_ink(look: Look) -> ui.Color {
+    if look.dark { ui.Color.mix_srgb(look.accent, ui.Color.from_rgb(0xffffff, 1.0), 0.45) } else { look.accent }
+}
+
+/// The ground, the letters and the dot of a coloured pill.
+@derive(Copy, Eq)
+pub struct Tint { bg: ui.Color, fg: ui.Color, dot: ui.Color }
+
+/// The colour names a choice can have, after `default`.
+pub const TINTS: [str; 9] = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"]
+
+priv fn tint_of(bg: u32, fg: u32, dot: u32) -> Tint {
+    Tint { bg: ui.Color.from_rgb(bg, 1.0), fg: ui.Color.from_rgb(fg, 1.0), dot: ui.Color.from_rgb(dot, 1.0) }
+}
+
+/// The tint of a colour name. `amber`, as the workspace file calls it, is orange; an unknown name is `default`.
+pub fn tint(name: str, dark: bool) -> Tint {
+    match name {
+        "gray" => if dark { tint_of(0x39393c, 0xd6d4d4, 0xa09da1) } else { tint_of(0xeeedec, 0x5d5956, 0x9c9895) }
+        "brown" => if dark { tint_of(0x3f322a, 0xe5cbb8, 0xbd8d6c) } else { tint_of(0xf1e8e2, 0x73503a, 0xa9795a) }
+        "orange" | "amber" => if dark { tint_of(0x483720, 0xffdb98, 0xe3a544) } else { tint_of(0xfff0d4, 0x87520b, 0xe39a21) }
+        "yellow" => if dark { tint_of(0x454021, 0xf6e59a, 0xd9c24a) } else { tint_of(0xfbf3c4, 0x6f5d0b, 0xd3b41c) }
+        "green" => if dark { tint_of(0x203e34, 0xa7e4c4, 0x64c99d) } else { tint_of(0xe1f3e9, 0x226346, 0x309968) }
+        "blue" => if dark { tint_of(0x233449, 0xb3d4fa, 0x5c9ee8) } else { tint_of(0xe2eefb, 0x1f5590, 0x3d86d6) }
+        "purple" => if dark { tint_of(0x362b47, 0xdbc4f5, 0xa981dc) } else { tint_of(0xf0e8fa, 0x66408f, 0x9466c9) }
+        "pink" => if dark { tint_of(0x472a39, 0xf9bfda, 0xe27aad) } else { tint_of(0xfce6f0, 0x933766, 0xd8649c) }
+        "red" => if dark { tint_of(0x49292e, 0xffbcc0, 0xee6a72) } else { tint_of(0xfde6e6, 0x9b2a30, 0xdc4a52) }
+        _ => if dark { tint_of(0x313133, 0xebe9e7, 0x8a888c) } else { tint_of(0xf4f3f2, 0x292828, 0xbab6b3) }
+    }
+}

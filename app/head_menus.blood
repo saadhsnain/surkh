@@ -1,0 +1,265 @@
+/// What opens over the page from its head: the page menu, the icon picker, cover and property menus, and notices.
+namespace surkh
+
+priv const PICK_W: f32 = 344.0
+priv const PICK_H: f32 = 380.0
+priv const CELL: f32 = 32.0
+priv const COLUMNS: u64 = 10
+
+fn icon_search_id() -> ui.Id { kit.field_id(ui.key("root").child("icons").child("box").child("pick").child("top"), "q") }
+
+fn value_field_id() -> ui.Id { kit.field_id(ui.key("root").child("value").child("box").child("pick"), "f") }
+
+priv fn close() -> Msg { .Head { msg: .Close } }
+
+priv fn entry(text: str, icon: kit.Icon, hint: str, msg: Msg) -> kit.Item<Msg> {
+    let it = kit.item(text, msg.clone())
+    it.icon = .Some(icon)
+    it.hint = hint.clone()
+    it
+}
+
+priv fn draw_more(s: State, mut v: ui.View<Msg>, window: ui.Size) {
+    let wide = entry("Full width", .Maximize2, "", .Head { msg: .Wide })
+    wide.checked = s.book.wide
+    let star = if s.head.favorite { "Remove from favorites" } else { "Add to favorites" }
+    let items: Vec<kit.Item<Msg>> = [entry(star, .Star, "", .Head { msg: .Favorite }), entry("Add subpage", .Plus, "", .Head { msg: .AddSubpage })]
+    items.push(entry("Duplicate", .Copy, "", .Head { msg: .Duplicate }))
+    // A row stays in its database.
+    if !s.head.row { items.push(entry("Move to…", .FolderInput, "", .Head { msg: .Open { popup: .Move } })) }
+    items.push(entry("Copy link", .Link, "", .Head { msg: .CopyLink }))
+    items.push(kit.separator())
+    items.push(move wide)
+    if !s.head.database { items.push(entry("Add database", .Table2, "", .Head { msg: .AddDatabase })) }
+    items.push(kit.separator())
+    items.push(entry("Export as Markdown", .Download, "⇧⌘E", .Head { msg: .ExportPage }))
+    items.push(entry("Export Workspace…", .Download, "", .Head { msg: .ExportWorkspace }))
+    items.push(entry("Import…", .Upload, "⌘O", .Head { msg: .Import }))
+    items.push(kit.separator())
+    items.push(entry("Undo", .RotateCcw, "⌘Z", .Head { msg: .Undo }))
+    items.push(entry("Redo", .ArrowRight, "⇧⌘Z", .Head { msg: .Redo }))
+    items.push(kit.separator())
+    let trash = entry("Move to Trash", .Trash2, "", .Head { msg: .Trash })
+    trash.danger = true
+    items.push(move trash)
+    if s.head.edited > 0 { items.push(kit.heading("Edited ${day_name(s.head.edited)}")) }
+    let anchor = ui.Rect { x: s.side_width() + s.main_width() - 42.0, y: 9.0, w: 28.0, h: 28.0 }
+    kit.menu(mut v, "more", anchor, 244.0, window, kit_look(s.look), move items, .None, .None, close())
+}
+
+/// Where this page can go: the top, or a page that is no database and not under it.
+priv fn move_targets(s: State) -> Vec<kit.Item<Msg>> {
+    let me = s.book.current
+    let term = std.text.lower(s.head.search.trim())
+    let out: Vec<kit.Item<Msg>> = []
+    let top = entry("Private", .House, "", .Head { msg: .MoveTo { parent: 0 } })
+    if term.is_empty() || "private".contains(term) { out.push(move top) }
+    for p in s.book.live() {
+        if !p.table.is_empty() || (!term.is_empty() && !std.text.lower(p.label).contains(term)) { continue }
+        let under = false
+        let at = p.id
+        for _ in 0..32 {
+            if at == me { under = true }
+            if at == 0 { break }
+            at = s.book.parent(at)
+        }
+        if under { continue }
+        out.push(kit.item("${page_glyph(p.icon)}  ${p.label}", .Head { msg: .MoveTo { parent: p.id } }))
+    }
+    out
+}
+
+priv fn move_typed(move text: str) -> Msg { .Head { msg: .Search { text } } }
+
+priv fn draw_move(s: State, mut v: ui.View<Msg>, window: ui.Size) {
+    let items = move_targets(s)
+    let enter = if items.len() > 0 && items[0].msg is .Some(m) { m.clone() } else { close() }
+    let same = Msg.Head { msg: .Search { text: s.head.search.clone() } }
+    let filter = kit.Filter<Msg> { value: s.head.search.clone(), placeholder: "Move page to…", typed: move_typed, up: same.clone(), down: same, enter }
+    let anchor = ui.Rect { x: s.side_width() + s.main_width() - 42.0, y: 9.0, w: 28.0, h: 28.0 }
+    let chosen: Option<u64> = if items.is_empty() { .None } else { .Some(0) }
+    kit.menu(mut v, "move", anchor, 280.0, window, kit_look(s.look), move items, chosen, .Some(move filter), close())
+}
+
+priv fn draw_cover_menu(s: State, mut v: ui.View<Msg>, window: ui.Size) {
+    let hunza = entry("Hunza valley", .Image, "", .Head { msg: .Cover { name: "hunza" } })
+    hunza.checked = s.head.cover == "hunza"
+    let plain = kit.item("Vermilion", Msg.Head { msg: .Cover { name: "plain" } })
+    plain.swatch = .Some(rgb(0xdf3439))
+    plain.checked = s.head.cover == "plain"
+    let items: Vec<kit.Item<Msg>> = [move hunza, move plain]
+    if !s.head.cover.is_empty() {
+        items.push(kit.separator())
+        items.push(entry("Remove cover", .X, "", .Head { msg: .Cover { name: "" } }))
+    }
+    let at = head_at(s)
+    let (left, _) = s.column()
+    let anchor = if s.head.cover.is_empty() {
+        ui.Rect { x: s.side_width() + left, y: s.head_top() + at.title_y - 32.0, w: 100.0, h: 26.0 }
+    } else {
+        let b = cover_button(s.main_width())
+        ui.Rect { x: s.side_width() + b.x - 74.0, y: s.head_top() + b.y, w: b.w, h: b.h }
+    }
+    kit.menu(mut v, "cover", anchor, 200.0, window, kit_look(s.look), move items, .None, .None, close())
+}
+
+/// The emoji whose words hold every word of `term`.
+pub fn emoji_matches(group: str, term: str) -> Vec<str> {
+    let wanted = [w.clone() for w in std.text.lower(term.trim()).split(" ") if !w.is_empty()]
+    let out: Vec<str> = []
+    for item in group.split("|") {
+        let parts = item.split(" ")
+        let found = true
+        for w in wanted {
+            let hit = false
+            for i in 1..parts.len() { if parts[i].starts_with(w) { hit = true } }
+            if !hit { found = false }
+        }
+        if found { out.push(parts[0].clone()) }
+    }
+    out
+}
+
+priv fn icon_typed(move text: str) -> Msg { .Head { msg: .Search { text } } }
+
+priv fn draw_grid_of(s: State, mut v: ui.View<Msg>, key: str, title: str, glyphs: Vec<str>) {
+    if glyphs.is_empty() { return }
+    let c = s.look.color
+    v.stack("h$key", ui.Box { h: .Fixed(26.0) }) { mut v =>
+        kit.label(mut v, title, 4.0, 4.0, 240.0, 22.0, kit.SMALL, rgb(c.muted), slot(.Body), .Left)
+    }
+    let rows = (glyphs.len() + COLUMNS - 1) / COLUMNS
+    let hover = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(s.look)) })
+    for r in 0..rows {
+        v.stack("$key$r", ui.Box { h: .Fixed(CELL) }) { mut v =>
+            for n in 0..COLUMNS {
+                let glyph = glyphs.get_cloned(r * COLUMNS + n) ?? break
+                spot(mut v, "e$n", ui.Rect { x: n.to_f32() * CELL, y: 0.0, w: CELL, h: CELL }, hover) { mut v =>
+                    let _ = v.paint_text(glyph, ui.PaintText { at: ui.Rect { x: 0.0, y: 4.0, w: CELL, h: CELL - 4.0 }, color: rgb(c.ink), font: ui.Font.aligned(20.0, slot(.Body), .Center) })
+                    v.on_click(.Head { msg: .Icon { glyph: glyph.clone() } })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_icons(s: State, mut v: ui.View<Msg>, window: ui.Size) {
+    let look = s.look
+    let k = kit_look(look)
+    let at = head_at(s)
+    let (left, _) = s.column()
+    let anchor = ui.Rect { x: s.side_width() + left, y: s.head_top() + at.icon_y, w: ICON_W, h: ICON_H }
+    kit.popover(mut v, "icons", anchor, PICK_W, PICK_H, window, k, close()) { mut v =>
+        v.col("pick", ui.Box { h: .Fill, pad: ui.Insets.all(10.0), gap: 6.0 }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(32.0), gap: 6.0 }) { mut v =>
+                let matches: Vec<str> = []
+                if !s.head.search.trim().is_empty() {
+                    for (_, group) in emoji_groups() { for g in emoji_matches(group, s.head.search) { matches.push(g.clone()) } }
+                }
+                let keys = kit.FieldKeys {
+                    enter: if matches.is_empty() { .None } else { .Some(Msg.Head { msg: .Icon { glyph: matches[0].clone() } }) }
+                    escape: .Some(close())
+                }
+                let width = PICK_W - 22.0 - if s.head.icon.is_empty() { 84.0 } else { 168.0 }
+                kit.field(mut v, "q", "Search emoji…", s.head.search, .Fixed(width), 32.0, true, k, move keys) { move text => icon_typed(move text) }
+                kit.text_button(mut v, "random", .None, "Random", k, .Head { msg: .Random })
+                if !s.head.icon.is_empty() { kit.text_button(mut v, "remove", .None, "Remove", k, .Head { msg: .Icon { glyph: "" } }) }
+            }
+            // A new search starts at the top.
+            v.scroll("list@${s.head.search}", ui.Box { h: .Fill }) { mut v =>
+                if s.head.search.trim().is_empty() {
+                    draw_grid_of(s, mut v, "recent", "Recent", [s.head.recent[s.head.recent.len() - 1 - i].clone() for i in 0..s.head.recent.len()])
+                    let n: u64 = 0
+                    for (name, group) in emoji_groups() {
+                        draw_grid_of(s, mut v, "g$n", name, emoji_matches(group, ""))
+                        n += 1
+                    }
+                } else {
+                    let found: Vec<str> = []
+                    for (_, group) in emoji_groups() { for g in emoji_matches(group, s.head.search) { found.push(g.clone()) } }
+                    if found.is_empty() {
+                        v.stack("none", ui.Box { h: .Fixed(40.0) }) { mut v =>
+                            kit.label(mut v, "No emoji found", 4.0, 8.0, 240.0, 28.0, kit.TEXT, rgb(look.color.muted), slot(.Body), .Left)
+                        }
+                    }
+                    draw_grid_of(s, mut v, "found", "Results", found)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_value_popup(s: State, mut v: ui.View<Msg>, at: u64, window: ui.Size) {
+    let p = s.head.props.get_view(at) ?? return
+    let k = kit_look(s.look)
+    let (_, value) = prop_rects(s, at)
+    let box = ui.Rect { x: s.side_width() + value.x, y: s.head_top() + value.y, w: value.w, h: value.h }
+    if typed_kind(p.kind) {
+        // The field stands where the value was.
+        let anchor = ui.Rect { x: box.x, y: box.y - 4.0, w: box.w, h: 0.0 }
+        let hint = if p.kind == "date" { "YYYY-MM-DD" } else { "Empty" }
+        let width = std.num.min(std.num.max(box.w, 200.0), 420.0)
+        kit.popover(mut v, "value", anchor, width, 36.0, window, k, close()) { mut v =>
+            v.col("pick", ui.Box { h: .Fill, pad: ui.Insets.all(2.0) }) { mut v =>
+                let keys = kit.FieldKeys { enter: .Some(close()), escape: .Some(close()) }
+                kit.field(mut v, "f", hint, p.value, .Fill, 30.0, false, k, move keys) { move text => Msg.Head { msg: .Typed { at, text } } }
+            }
+        }
+        return
+    }
+    let chosen = p.value.split("\n")
+    let wanted = s.head.search.trim()
+    let term = std.text.lower(wanted)
+    let items: Vec<kit.Item<Msg>> = []
+    let exists = false
+    for i in 0..p.choices.len() {
+        let (name, color) = p.choices[i].clone()
+        if name == wanted { exists = true }
+        if !std.text.lower(name).contains(term) { continue }
+        let it = kit.item(name, Msg.Head { msg: .Choose { at, name: name.clone() } })
+        it.swatch = .Some(kit.tint(color, s.look.dark).dot)
+        it.checked = chosen.contains(name)
+        items.push(move it)
+    }
+    if !wanted.is_empty() && !exists { items.push(entry("Create “$wanted”", .Plus, "", .Head { msg: .Create { at } })) }
+    let enter = if items.len() > 0 && items[0].msg is .Some(first) { first.clone() } else { close() }
+    let marked: Option<u64> = if wanted.is_empty() || items.is_empty() { .None } else { .Some(0) }
+    if wanted.is_empty() && p.kind != "status" && !p.value.is_empty() {
+        items.push(kit.separator())
+        items.push(entry("Clear", .X, "", .Head { msg: .Choose { at, name: "" } }))
+    }
+    let same = Msg.Head { msg: .Search { text: s.head.search.clone() } }
+    let filter = kit.Filter<Msg> { value: s.head.search.clone(), placeholder: "Search or create…", typed: move_typed, up: same.clone(), down: same, enter }
+    kit.menu(mut v, "value", box, 240.0, window, k, move items, marked, .Some(move filter), close())
+}
+
+priv fn draw_new_prop(s: State, mut v: ui.View<Msg>, window: ui.Size) {
+    let items: Vec<kit.Item<Msg>> = []
+    for (kind, label) in core.KINDS { items.push(entry(label, kind_icon(kind), "", .Head { msg: .AddProperty { kind: kind.clone() } })) }
+    let r = add_property_rect(s, head_at(s))
+    let anchor = ui.Rect { x: s.side_width() + r.x, y: s.head_top() + r.y, w: r.w, h: r.h }
+    kit.menu(mut v, "newprop", anchor, 220.0, window, kit_look(s.look), move items, .None, .None, close())
+}
+
+pub fn draw_head_over(s: State, mut v: ui.View<Msg>) {
+    let window = ui.Size { w: s.width, h: s.height }
+    if s.screen == .Page {
+        match s.head.popup {
+            .Closed => {}
+            .More => draw_more(s, mut v, window)
+            .Cover => draw_cover_menu(s, mut v, window)
+            .Icons => draw_icons(s, mut v, window)
+            .Move => draw_move(s, mut v, window)
+            .Value { at } => draw_value_popup(s, mut v, at, window)
+            .NewProp => draw_new_prop(s, mut v, window)
+        }
+    }
+    let k = kit_look(s.look)
+    if s.head.pending is .Some(book) {
+        let count = book.live().len()
+        let text = "Open ${count} pages from this backup? This replaces all current pages. A copy of them is kept beside the notebook."
+        kit.confirm(mut v, "Replace workspace?", text, "Replace", true, window, k, .Head { msg: .Replace }, close())
+    }
+    let notice = if s.head.toast.is_empty() { s.head.warning.clone() } else { s.head.toast.clone() }
+    if !notice.is_empty() { kit.toast(mut v, notice, window, k) }
+}

@@ -1,0 +1,56 @@
+#!/bin/sh
+# Builds dist/Surkh.app: an optimized binary, its fonts and pictures, an icon and an ad-hoc signature.
+# Needs the Blood toolchain on PATH (or in .blood), and ImageMagick for the icon.
+set -eu
+cd "$(dirname "$0")"
+PATH="$PWD/.blood/bin:$PATH"
+name="Surkh"
+version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' app/package.blood)
+app="dist/$name.app"
+
+blood build surkh.main --release -o "dist/surkh"
+
+rm -rf "$app" dist/Surkh.iconset
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist/Surkh.iconset
+mv dist/surkh "$app/Contents/MacOS/$name"
+cp -R assets/fonts "$app/Contents/Resources/fonts"
+cp assets/hunza.webp assets/mark.png "$app/Contents/Resources/"
+# The licences travel with the download.
+cp LICENSE LICENSE-bloodsidian lib/kit/LICENSE-lucide "$app/Contents/Resources/"
+
+# The Dock icon is red to every edge and macOS cuts its shape. A tile with a border or a margin of its own is
+# boxed in a second one. `sips` draws the SVG as macOS does; ImageMagick's own reader bends its curves.
+sed 's/stroke="white"/stroke="#DF2936"/' assets/icon.svg >dist/Surkh.iconset/mark.svg
+sips -s format png -z 1028 1028 dist/Surkh.iconset/mark.svg --out dist/Surkh.iconset/mark.png >/dev/null
+magick dist/Surkh.iconset/mark.png -background '#DF2936' -gravity center -extent 1024x1024 -flatten dist/Surkh.iconset/full.png
+for size in 16 32 128 256 512; do
+    magick dist/Surkh.iconset/full.png -resize "${size}x${size}" "dist/Surkh.iconset/icon_${size}x${size}.png"
+    magick dist/Surkh.iconset/full.png -resize "$((size * 2))x$((size * 2))" "dist/Surkh.iconset/icon_${size}x${size}@2x.png"
+done
+rm dist/Surkh.iconset/mark.svg dist/Surkh.iconset/mark.png dist/Surkh.iconset/full.png
+iconutil -c icns dist/Surkh.iconset -o "$app/Contents/Resources/Surkh.icns"
+rm -rf dist/Surkh.iconset
+
+# The lowest macOS the binary says it runs on.
+minos=$(otool -l "$app/Contents/MacOS/$name" | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>$name</string>
+<key>CFBundleIconFile</key><string>Surkh</string>
+<key>CFBundleIdentifier</key><string>tech.sarhad.surkh</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleName</key><string>$name</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+<key>LSMinimumSystemVersion</key><string>$minos</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+plutil -lint -s "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+echo "Built $PWD/$app"

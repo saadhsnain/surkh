@@ -1,0 +1,30 @@
+/// The way back and forward.
+namespace surkh
+
+@derive(Copy, Eq, Show)
+pub enum Screen { Page, Home, Tasks, Trash }
+
+/// A place that was visited: a screen, the page on it, and how far it was read.
+@derive(Copy)
+pub struct Place { screen: Screen = .Home, id: u64 = 0, spot: Spot = Spot {} }
+
+pub struct History { back: Vec<Place> = [], ahead: Vec<Place> = [] }
+
+/// How many places are remembered.
+const STEPS: u64 = 100
+
+/// Leaves `from` for another place, so that Back returns to it.
+pub fn History.leave(mut h: History, from: Place) {
+    if h.back.len() == STEPS { try { let _ = h.back.remove(0)? } catch { std.NotFound { .. } => return } }
+    h.back.push(from)
+    h.ahead = []
+}
+
+/// Takes one step back, or forward, from `now`. Returns where it leads.
+pub fn History.travel(mut h: History, now: Place, back: bool) -> Option<Place> {
+    let from = if back { h.back.len() } else { h.ahead.len() }
+    if from == 0 { return .None }
+    let to = try { if back { h.back.remove(from - 1)? } else { h.ahead.remove(from - 1)? } } catch { std.NotFound { .. } => return .None }
+    if back { h.ahead.push(now) } else { h.back.push(now) }
+    .Some(to)
+}

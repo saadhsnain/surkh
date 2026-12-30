@@ -1,0 +1,14 @@
+namespace surkh
+
+test "options are read" {
+    assert read_args([]) == .Ok(Args {})
+    assert read_args(["--sample", "--page", "2", "--theme", "light", "--size", "900x700", "--shot", "a.png"])
+        == .Ok(Args { sample: true, page: 2, dark: .Some(false), w: 900.0, h: 700.0, shot: "a.png" })
+    assert read_args(["-psn_0_1234"]) == .Ok(Args {})
+}
+
+test "bad options are named" {
+    let bad: Vec<Vec<str>> = [["--shot"], ["--what", "1"], ["--theme", "blue"], ["--page", "x"], ["--size", "9x9"]]
+    for args in bad { assert read_args(args) is .Err }
+    assert read_args(["--sample", "--file", "a"]) is .Err
+}

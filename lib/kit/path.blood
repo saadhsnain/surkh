@@ -1,0 +1,277 @@
+/// Turns the shapes of an icon into straight pieces: the path language of SVG (`M L H V C S Q A Z`, both cases),
+/// and `circle cx cy r`, `rect x y w h rx`, `line x1 y1 x2 y2`, `polyline x y ...`, separated by `;`.
+/// Nothing is kept and nothing is collected, so a picture can be walked in every frame.
+namespace kit
+
+/// Where the reading has got to in one shape.
+@derive(Copy)
+priv struct Reader { at: u64 = 0, end: u64 }
+
+/// The pen: where it is, where its line began, and the last control point for the smooth commands.
+@derive(Copy)
+priv struct Pen { x: f32 = 0.0, y: f32 = 0.0, start_x: f32 = 0.0, start_y: f32 = 0.0, cx: f32 = 0.0, cy: f32 = 0.0, qx: f32 = 0.0, qy: f32 = 0.0 }
+
+const PI: f32 = 3.14159265
+/// The widest turn one piece of an arc makes.
+const TURN: f32 = 0.3927
+
+/// Calls `pen` with every point: `true` starts a new line there, `false` continues the line to it.
+/// Curves are cut into pieces no longer than about `step`.
+pub fn walk(shapes: str, step: f32, pen: |bool, f32, f32| -> ()) {
+    let from: u64 = 0
+    for i in 0..=shapes.len() {
+        if i < shapes.len() && shapes.byte(i) != ';' { continue }
+        walk_shape(shapes, from, i, std.num.max(step, 0.05), pen)
+        from = i + 1
+    }
+}
+
+priv fn walk_shape(shapes: str, from: u64, to: u64, step: f32, pen: |bool, f32, f32| -> ()) {
+    let shape: view str = shapes[from..to]
+    let r = Reader { at: from, end: to }
+    if shape.starts_with("circle ") {
+        r.at += 7
+        let cx = r.number(shapes)
+        let cy = r.number(shapes)
+        let radius = r.number(shapes)
+        pen(true, cx + radius, cy)
+        sweep(cx, cy, radius, radius, 0.0, 0.0, 2.0 * PI, step, pen)
+    } else if shape.starts_with("rect ") {
+        r.at += 5
+        let x = r.number(shapes)
+        let y = r.number(shapes)
+        let w = r.number(shapes)
+        let h = r.number(shapes)
+        rounded(x, y, w, h, r.number(shapes), step, pen)
+    } else if shape.starts_with("line ") {
+        r.at += 5
+        let x1 = r.number(shapes)
+        let y1 = r.number(shapes)
+        pen(true, x1, y1)
+        let x2 = r.number(shapes)
+        pen(false, x2, r.number(shapes))
+    } else if shape.starts_with("polyline ") {
+        r.at += 9
+        let first = true
+        while r.more(shapes) {
+            let x = r.number(shapes)
+            pen(first, x, r.number(shapes))
+            first = false
+        }
+    } else {
+        walk_path(shapes, mut r, step, pen)
+    }
+}
+
+priv fn rounded(x: f32, y: f32, w: f32, h: f32, rx: f32, step: f32, pen: |bool, f32, f32| -> ()) {
+    let c = std.num.max(std.num.min(rx, std.num.min(w, h) / 2.0), 0.0)
+    pen(true, x + c, y)
+    pen(false, x + w - c, y)
+    if c > 0.0 { sweep(x + w - c, y + c, c, c, 0.0, -PI / 2.0, PI / 2.0, step, pen) }
+    pen(false, x + w, y + h - c)
+    if c > 0.0 { sweep(x + w - c, y + h - c, c, c, 0.0, 0.0, PI / 2.0, step, pen) }
+    pen(false, x + c, y + h)
+    if c > 0.0 { sweep(x + c, y + h - c, c, c, 0.0, PI / 2.0, PI / 2.0, step, pen) }
+    pen(false, x, y + c)
+    if c > 0.0 { sweep(x + c, y + c, c, c, 0.0, PI, PI / 2.0, step, pen) }
+}
+
+priv fn pieces(length: f32, step: f32, least: u64) -> u64 {
+    std.num.clamp(std.f32.ceil(length / step).to_u64(), least, 48)
+}
+
+/// Draws on from the pen along an ellipse: centre, radii, tilt, start angle and how far round.
+priv fn sweep(cx: f32, cy: f32, rx: f32, ry: f32, tilt: f32, start: f32, turn: f32, step: f32, pen: |bool, f32, f32| -> ()) {
+    let least = std.f32.ceil(turn.abs() / TURN).to_u64()
+    let n = pieces(turn.abs() * std.num.max(rx, ry), step, std.num.max(least, 1))
+    let ct = std.f32.cos(tilt)
+    let st = std.f32.sin(tilt)
+    for i in 1..=n {
+        let a = start + turn * i.to_f32() / n.to_f32()
+        let ex = rx * std.f32.cos(a)
+        let ey = ry * std.f32.sin(a)
+        pen(false, cx + ex * ct - ey * st, cy + ex * st + ey * ct)
+    }
+}
+
+/// The arc of an `A` command, from its end points to a centre (SVG 1.1, appendix F.6).
+priv fn arc(x0: f32, y0: f32, radius_x: f32, radius_y: f32, tilt: f32, large: bool, positive: bool, x1: f32, y1: f32, step: f32, pen: |bool, f32, f32| -> ()) {
+    let rx = radius_x.abs()
+    let ry = radius_y.abs()
+    if rx == 0.0 || ry == 0.0 || (x0 == x1 && y0 == y1) {
+        pen(false, x1, y1)
+        return
+    }
+    let ct = std.f32.cos(tilt)
+    let st = std.f32.sin(tilt)
+    let mx = (x0 - x1) / 2.0
+    let my = (y0 - y1) / 2.0
+    let px = ct * mx + st * my
+    let py = -st * mx + ct * my
+    // Radii too small to reach the end point grow until they do.
+    let lack = px * px / (rx * rx) + py * py / (ry * ry)
+    if lack > 1.0 {
+        let grow = std.f32.sqrt(lack)
+        rx = rx * grow
+        ry = ry * grow
+    }
+    let below = rx * rx * py * py + ry * ry * px * px
+    let k = std.f32.sqrt(std.num.max((rx * rx * ry * ry - below) / below, 0.0))
+    let side: f32 = if large == positive { -k } else { k }
+    let qx = side * rx * py / ry
+    let qy = -side * ry * px / rx
+    let cx = ct * qx - st * qy + (x0 + x1) / 2.0
+    let cy = st * qx + ct * qy + (y0 + y1) / 2.0
+    let start = std.f32.atan2((py - qy) / ry, (px - qx) / rx)
+    let turn = std.f32.atan2((-py - qy) / ry, (-px - qx) / rx) - start
+    if positive && turn < 0.0 { turn += 2.0 * PI }
+    if !positive && turn > 0.0 { turn -= 2.0 * PI }
+    sweep(cx, cy, rx, ry, tilt, start, turn, step, pen)
+}
+
+priv fn cubic(x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, step: f32, pen: |bool, f32, f32| -> ()) {
+    let n = pieces(far(x0, y0, x1, y1) + far(x1, y1, x2, y2) + far(x2, y2, x3, y3), step, 4)
+    for i in 1..=n {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        let a = u * u * u
+        let b = 3.0 * u * u * t
+        let c = 3.0 * u * t * t
+        let d = t * t * t
+        pen(false, a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3)
+    }
+}
+
+priv fn far(ax: f32, ay: f32, bx: f32, by: f32) -> f32 { std.f32.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)) }
+
+/// Skips spaces and commas, and says whether a number follows.
+priv fn Reader.more(mut r: Reader, text: str) -> bool {
+    while r.at < r.end && (text.byte(r.at) == ' ' || text.byte(r.at) == ',') { r.at += 1 }
+    r.at < r.end && (is_digit(text.byte(r.at)) || text.byte(r.at) == '-' || text.byte(r.at) == '+' || text.byte(r.at) == '.')
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The next number, or 0 when there is none. A sign or a second point starts the next one, as SVG allows.
+priv fn Reader.number(mut r: Reader, text: str) -> f32 {
+    if !r.more(text) { return 0.0 }
+    let sign: f32 = if text.byte(r.at) == '-' { -1.0 } else { 1.0 }
+    if text.byte(r.at) == '-' || text.byte(r.at) == '+' { r.at += 1 }
+    let whole: f32 = 0.0
+    while r.at < r.end && is_digit(text.byte(r.at)) {
+        whole = whole * 10.0 + (text.byte(r.at) - '0').to_f32()
+        r.at += 1
+    }
+    let part: f32 = 0.0
+    let scale: f32 = 1.0
+    if r.at < r.end && text.byte(r.at) == '.' {
+        r.at += 1
+        while r.at < r.end && is_digit(text.byte(r.at)) {
+            part = part * 10.0 + (text.byte(r.at) - '0').to_f32()
+            scale = scale * 10.0
+            r.at += 1
+        }
+    }
+    sign * (whole + part / scale)
+}
+
+/// An arc's flag is one digit, and the next number may follow it with no space.
+priv fn Reader.flag(mut r: Reader, text: str) -> bool {
+    if !r.more(text) { return false }
+    r.at += 1
+    text.byte(r.at - 1) == '1'
+}
+
+priv fn walk_path(text: str, mut r: Reader, step: f32, pen: |bool, f32, f32| -> ()) {
+    let p = Pen {}
+    let command: u8 = 0
+    let last: u8 = 0
+    while true {
+        if !r.more(text) {
+            if r.at >= r.end { break }
+            command = text.byte(r.at)
+            r.at += 1
+        } else if command == 0 || command == 'z' || command == 'Z' {
+            break
+        }
+        // A small letter measures from where the pen is.
+        let small = command >= 'a'
+        let kind = if small { command - 32u8 } else { command }
+        let ox: f32 = if small { p.x } else { 0.0 }
+        let oy: f32 = if small { p.y } else { 0.0 }
+        match kind {
+            'M' => {
+                p.x = ox + r.number(text)
+                p.y = oy + r.number(text)
+                p.start_x = p.x
+                p.start_y = p.y
+                pen(true, p.x, p.y)
+                // Further pairs are lines.
+                command = if small { 'l' } else { 'L' }
+            }
+            'L' => {
+                p.x = ox + r.number(text)
+                p.y = oy + r.number(text)
+                pen(false, p.x, p.y)
+            }
+            'H' => {
+                p.x = ox + r.number(text)
+                pen(false, p.x, p.y)
+            }
+            'V' => {
+                p.y = oy + r.number(text)
+                pen(false, p.x, p.y)
+            }
+            'C' | 'S' => {
+                let smooth = last == 'C' || last == 'S'
+                let x1: f32 = if smooth { 2.0 * p.x - p.cx } else { p.x }
+                let y1: f32 = if smooth { 2.0 * p.y - p.cy } else { p.y }
+                if kind == 'C' {
+                    x1 = ox + r.number(text)
+                    y1 = oy + r.number(text)
+                }
+                p.cx = ox + r.number(text)
+                p.cy = oy + r.number(text)
+                let x = ox + r.number(text)
+                let y = oy + r.number(text)
+                cubic(p.x, p.y, x1, y1, p.cx, p.cy, x, y, step, pen)
+                p.x = x
+                p.y = y
+            }
+            'Q' | 'T' => {
+                let smooth = last == 'Q' || last == 'T'
+                p.qx = if smooth { 2.0 * p.x - p.qx } else { p.x }
+                p.qy = if smooth { 2.0 * p.y - p.qy } else { p.y }
+                if kind == 'Q' {
+                    p.qx = ox + r.number(text)
+                    p.qy = oy + r.number(text)
+                }
+                let x = ox + r.number(text)
+                let y = oy + r.number(text)
+                let third: f32 = 2.0 / 3.0
+                cubic(p.x, p.y, p.x + third * (p.qx - p.x), p.y + third * (p.qy - p.y), x + third * (p.qx - x), y + third * (p.qy - y), x, y, step, pen)
+                p.x = x
+                p.y = y
+            }
+            'A' => {
+                let rx = r.number(text)
+                let ry = r.number(text)
+                let tilt = r.number(text) * PI / 180.0
+                let large = r.flag(text)
+                let positive = r.flag(text)
+                let x = ox + r.number(text)
+                let y = oy + r.number(text)
+                arc(p.x, p.y, rx, ry, tilt, large, positive, x, y, step, pen)
+                p.x = x
+                p.y = y
+            }
+            'Z' => {
+                pen(false, p.start_x, p.start_y)
+                p.x = p.start_x
+                p.y = p.start_y
+            }
+            _ => break
+        }
+        last = kind
+    }
+}

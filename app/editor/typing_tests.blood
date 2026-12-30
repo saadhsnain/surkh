@@ -1,0 +1,274 @@
+/// Writing on a page with keys and the pointer, without a window.
+namespace surkh
+
+layer HalfWide: Ruler {
+    fn width(text: str, size: f32, _face: rich.Face) -> f32 { std.text.char_count(text).to_f32() * size * 0.5 }
+}
+
+layer NoBoard: Board {
+    fn read() -> str { "pasted\r\ntext" }
+    fn write(_text: str) {}
+}
+
+const TEXT: str = "# Title\n\nThe first **bold** paragraph.\n\nSecond paragraph\nof two lines.\n\n- [ ] task\n- item\n\n| a | b |\n|---|---|\n| x1 | y1 |\n\n```go\ncode()\n```\n\n[Other](#2) and [gone](#99) and [web](https://example.org/x)\n\nlast"
+
+/// A notebook with `text` as page 1, open, and a second page.
+priv fn desk(text: str) -> State {
+    let book = parse_book("{\"pages\":[{\"id\":1,\"title\":\"One\"},{\"id\":2,\"title\":\"Two\",\"body\":\"Other\"}],\"current\":1}") ?? core.Book.empty()
+    book.set_body(1, text)
+    let kind = Type { kit: draw.Kit { adv: rich.Advances.fixed(0.5), look: theme.Theme.dark() }, rise: [0.3 for _ in 0..rich.FACES] }
+    State.new(move book, move kind, 1200.0, 800.0)
+}
+
+priv fn turn(mut s: State) needs { Ruler, Board } {
+    s.run_ops()
+    s.prepare()
+}
+
+priv fn send(mut s: State, move msg: Msg) needs { Ruler, Board } {
+    let _ = update(mut s, move msg, ui.Cmds.new<Msg>())
+    turn(mut s)
+}
+
+priv fn act(mut s: State, op: Op) needs { Ruler, Board } { send(mut s, .Edit { op: op.clone() }) }
+
+priv fn body(s: State, id: u64) -> str { s.book.body(id) }
+
+priv fn caret(s: State) -> u64 { s.selection().1 }
+
+/// What stands in the text from the cursor on.
+priv fn ahead(s: State, n: u64) -> str {
+    let t = s.text()
+    t[caret(s)..std.num.min(caret(s) + n, t.len())].clone()
+}
+
+/// The point in the column where `words` start.
+priv fn spot_of(mut s: State, words: str) -> (f32, f32) needs { Ruler } {
+    let t = s.drafts[s.open_draft() ?? 0].doc.to_str()
+    let at = try { t.find_from(words, 0)? } catch { std.NotFound { .. } => 0 }
+    let p = s.pane.reader.point_of(at, s.pics, s.kind, s.look) ?? Point { row: 0, field: 0, line: 0, x: 0.0, y: 0.0, h: 0.0 }
+    (p.x, ui.engine.points(s.pane.reader.list.rows.top(p.row) - s.pane.reader.list.offset()) + p.y + p.h / 2.0)
+}
+
+priv fn tap(mut s: State, words: str, clicks: u32) needs { Ruler, Board } {
+    let (x, y) = spot_of(mut s, words)
+    act(mut s, .Press { x: x + 1.0, y, clicks, extend: false })
+    act(mut s, .Release)
+}
+
+test "a click puts the cursor at the clicked letter, and leaving shows the page formatted again" {
+    provide { HalfWide, NoBoard } {
+        let s = desk(TEXT)
+        turn(mut s)
+        for words in ["Title", "bold", "paragraph.", "of two", "task", "item", "x1", "y1", "code()", "last"] {
+            tap(mut s, words, 1)
+            assert s.pane.editing && s.caret_rect() is .Some(_)
+            // In front of a bold word the cursor stands outside its signs.
+            assert ahead(s, words.len() + 2).replace("**", "").starts_with(words[0..2].clone())
+            let at = caret(s)
+            tap(mut s, words, 1)
+            assert caret(s) == at
+        }
+        act(mut s, .Leave)
+        assert body(s, 1) == TEXT && !s.dirty
+    }
+}
+
+test "typing goes into the page, and undo takes it back" {
+    provide { HalfWide, NoBoard } {
+        let s = desk(TEXT)
+        turn(mut s)
+        tap(mut s, "last", 1)
+        act(mut s, .Type { text: "very " })
+        assert body(s, 1) == TEXT.replace("last", "very last") && s.dirty
+        act(mut s, .Go { way: .Left, extend: true, word: true })
+        act(mut s, .Wrap { sign: "**" })
+        assert body(s, 1) == TEXT.replace("last", "**very** last")
+        act(mut s, .Copy)
+        act(mut s, .Undo)
+        act(mut s, .Undo)
+        assert body(s, 1) == TEXT
+        act(mut s, .Redo)
+        assert body(s, 1) == TEXT.replace("last", "very last")
+    }
+}
+
+test "no Markdown shows where the cursor is, also in code and tables" {
+    provide { HalfWide, NoBoard } {
+        let s = desk(TEXT)
+        turn(mut s)
+        for words in ["Title", "bold", "of two", "task", "item", "x1", "y1", "code()"] {
+            tap(mut s, words, 1)
+            assert !s.pane.reader.page.note.blocks.any({ b => b.text.plain.contains("**") || b.text.plain.contains("```") || b.text.plain.contains("|") || b.text.plain.starts_with("#") })
+        }
+    }
+}
+
+test "an empty line that waits for words says so, and a space moves the cursor" {
+    provide { HalfWide, NoBoard } {
+        let s = desk("one")
+        turn(mut s)
+        tap(mut s, "one", 1)
+        act(mut s, .Go { way: .Bottom, extend: false, word: false })
+        act(mut s, .Enter)
+        assert s.pane.reader.page.note.blocks[1].hint == "Type '/' for commands"
+        act(mut s, .Type { text: "#" })
+        act(mut s, .Type { text: " " })
+        assert s.pane.reader.page.note.blocks[1].hint == "Heading 1"
+        let before = s.caret_rect() ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        act(mut s, .Type { text: " " })
+        act(mut s, .Type { text: " " })
+        let now = s.caret_rect() ?? before
+        assert now.x > before.x && now.y == before.y
+    }
+}
+
+test "up, down and the ends of a line keep to the words of headings, lists and quotes" {
+    provide { HalfWide, NoBoard } {
+        let s = desk("## Heading\n- item\n> quoted\n\n> [!note] Call\n> inside")
+        turn(mut s)
+        act(mut s, .Go { way: .Top, extend: false, word: false })
+        for want in ["item", "quoted", "", "Call", "inside"] {
+            act(mut s, .Go { way: .Down, extend: false, word: false })
+            act(mut s, .Go { way: .Start, extend: false, word: false })
+            assert ahead(s, want.len()) == want
+            act(mut s, .Go { way: .End, extend: false, word: false })
+            assert s.text()[0..caret(s)].ends_with(want)
+        }
+        for want in ["Call", "", "quoted", "item", "Heading"] {
+            act(mut s, .Go { way: .Up, extend: false, word: false })
+            act(mut s, .Go { way: .End, extend: false, word: false })
+            assert s.text()[0..caret(s)].ends_with(want)
+        }
+    }
+}
+
+test "line ends skip the signs in front of a line" {
+    provide { HalfWide, NoBoard } {
+        let s = desk("- [ ] one two")
+        turn(mut s)
+        act(mut s, .Go { way: .Bottom, extend: false, word: false })
+        act(mut s, .Go { way: .Start, extend: false, word: false })
+        assert caret(s) == 6
+        act(mut s, .Go { way: .Start, extend: false, word: false })
+        assert caret(s) == 6
+        act(mut s, .Go { way: .End, extend: false, word: false })
+        assert caret(s) == 13
+    }
+}
+
+test "an empty page can be clicked and written" {
+    provide { HalfWide, NoBoard } {
+        let s = desk("")
+        turn(mut s)
+        assert s.pane.reader.blank
+        act(mut s, .Press { x: 5.0, y: s.pane.reader.head + 5.0, clicks: 1, extend: false })
+        act(mut s, .Type { text: "x" })
+        assert body(s, 1) == "x" && !s.pane.reader.blank
+        act(mut s, .Erase { back: true, word: false })
+        assert body(s, 1) == ""
+    }
+}
+
+test "page links open, unknown ones are muted, and back returns" {
+    provide { HalfWide, NoBoard } {
+        let s = desk(TEXT)
+        turn(mut s)
+        let at = s.pane.reader.page.note.blocks.find_index({ b => b.text.plain.starts_with("Other and") }) ?? 0
+        let marks = s.pane.reader.page.note.blocks[at].text.marks.clone()
+        assert marks[0].link == .Note { target: "#2" } && marks[1].link == .Missing
+        let row = s.pane.reader.rows.find_index({ r => r.block == at }) ?? 0
+        send(mut s, .Follow { row, cell: 0, mark: 2 })
+        assert s.errands.url == "https://example.org/x" && s.book.current == 1
+        send(mut s, .Follow { row, cell: 0, mark: 1 })
+        assert s.book.current == 1
+        send(mut s, .Follow { row, cell: 0, mark: 0 })
+        assert s.book.current == 2 && s.text() == "Other"
+        send(mut s, .Travel { back: true })
+        assert s.book.current == 1 && s.text() == TEXT
+        send(mut s, .Travel { back: false })
+        assert s.book.current == 2
+    }
+}
+
+test "typing belongs to the page it was typed on" {
+    provide { HalfWide, NoBoard } {
+        let s = desk("One")
+        turn(mut s)
+        act(mut s, .Go { way: .Bottom, extend: false, word: false })
+        let _ = update(mut s, .Edit { op: .Type { text: "!" } }, ui.Cmds.new<Msg>())
+        let _ = update(mut s, .Go { id: 2 }, ui.Cmds.new<Msg>())
+        turn(mut s)
+        assert body(s, 1) == "One!" && body(s, 2) == "Other"
+    }
+}
+
+test "features can replace and choose text" {
+    provide { HalfWide, NoBoard } {
+        let s = desk("one two")
+        turn(mut s)
+        s.replace(4, 7, "2")
+        s.prepare()
+        assert body(s, 1) == "one 2"
+        s.select(0, 3)
+        turn(mut s)
+        assert s.selection() == (0u64, 3u64) && s.selection_rects().len() == 1
+        assert s.block_range(0) == (0u64, 5u64)
+        let box = s.block_rect(0) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert s.block_at(box.y + 2.0) == .Some(BlockHit { block: 0, row: 0 })
+        act(mut s, .Undo)
+        assert body(s, 1) == "one two"
+    }
+}
+
+test "keys and clicks reach the page through the window" {
+    provide { HalfWide, NoBoard } {
+        let s = desk(TEXT)
+        turn(mut s)
+        let w = ui.Scene.new<Msg>(1200.0, 800.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let (x, y) = spot_of(mut s, "Second")
+        let at = (s.side_width() + s.column().0 + x + 1.0, s.look.space.bar + y)
+        w.input_with(mut s, .Down { x: at.0, y: at.1 }, draw, update)
+        w.input_with(mut s, .Up { x: at.0, y: at.1 }, draw, update)
+        turn(mut s)
+        assert s.pane.editing && ahead(s, 6) == "Second"
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Commit { text: "A" }, draw, update)
+        w.input_with(mut s, .Key { key: .Space }, draw, update)
+        w.input_with(mut s, .Key { key: .Right, mods: ui.Mods { shift: true } }, draw, update)
+        turn(mut s)
+        assert body(s, 1) == TEXT.replace("Second", "A Second") && s.drafts[0].selected() == "S"
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Key { key: .Backspace }, draw, update)
+        turn(mut s)
+        assert body(s, 1) == TEXT.replace("Second", "A econd")
+    }
+}
+
+test "a click on a task's box changes one letter" {
+    provide { HalfWide, NoBoard } {
+        let s = desk(TEXT)
+        turn(mut s)
+        let w = ui.Scene.new<Msg>(1200.0, 800.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let (x, y) = spot_of(mut s, "task")
+        let at = (s.side_width() + s.column().0 + x - 15.0, s.look.space.bar + y)
+        w.input_with(mut s, .Down { x: at.0, y: at.1 }, draw, update)
+        w.input_with(mut s, .Up { x: at.0, y: at.1 }, draw, update)
+        turn(mut s)
+        assert body(s, 1) == TEXT.replace("[ ]", "[x]") && !s.pane.editing
+    }
+}
+
+test "a click below the text puts the cursor at its end" {
+    provide { HalfWide, NoBoard } {
+        let s = desk("## Scratch\n")
+        turn(mut s)
+        act(mut s, .Press { x: 5.0, y: 600.0, clicks: 1, extend: false })
+        act(mut s, .Type { text: "x" })
+        assert body(s, 1) == "## Scratch\nx"
+    }
+}

@@ -1,0 +1,383 @@
+/// What the app holds, and how messages change it. Each feature has its own file and hooks: `rail`, `head`, `grid`, `write`.
+namespace surkh
+
+@derive(Eq)
+pub enum Msg {
+    /// Opens a page.
+    Go { id: u64 }
+    /// Shows Home, Tasks or Trash.
+    Show { screen: Screen }
+    Travel { back: bool }
+    Sidebar
+    ScrollNote { dy: f32 }
+    /// A link was clicked. `cell` is 0 for a block's own text, or one more than the table cell.
+    Follow { row: u64, cell: u64, mark: u64 }
+    /// The pointer is over a link, or left it.
+    Over { on: bool }
+    Fold { group: u64 }
+    Copy { block: u64 }
+    CopyDone
+    /// The pointer is over a picture in row `row`, at a point of the picture, or it left.
+    Point { row: u64, x: f32, y: f32 }
+    Unpoint
+    /// Shows a picture as large as the window, or closes it.
+    Enlarge { row: u64 }
+    Shrink
+    /// Something done to the text. It waits until the next frame, because it may need to know where letters are.
+    Edit { op: Op }
+    /// The box of the task at byte `start` was clicked.
+    Tick { start: u64 }
+    Rail { msg: RailMsg }
+    Head { msg: HeadMsg }
+    Grid { msg: GridMsg }
+    Write { msg: WriteMsg }
+}
+
+/// Things that only the window loop can do.
+pub struct Errands { url: str = "", clip: Option<str> = .None }
+
+/// The open page on screen.
+pub struct Pane {
+    reader: Reader
+    /// The cursor is in the text.
+    editing: bool = false
+    shown: Shown = Shown {}
+    press: Press = Press {}
+    /// The code block that was just copied.
+    copied: Option<u64> = .None
+    /// The row and the part of a picture that the pointer is over.
+    pointed: Option<(u64, u64)> = .None
+}
+
+pub struct State {
+    book: core.Book
+    screen: Screen = .Home
+    pane: Pane
+    /// Every page that was written in, so that each keeps its undo.
+    drafts: Vec<Draft> = []
+    /// What to do to the text, in the order it came.
+    ops: Vec<Op> = []
+    history: History = History {}
+    sidebar: bool = true
+    /// The book differs from the file. `changes` counts, so that saving can wait for a pause.
+    dirty: bool = false
+    changes: u64 = 0
+    rail: Rail = Rail {}
+    head: Head = Head {}
+    grid: Grid = Grid {}
+    write: Write = Write {}
+    pics: Pictures = Pictures {}
+    errands: Errands = Errands {}
+    /// A clipboard of the app's own, for scripts. Without one the system's is used.
+    own_clipboard: Option<str> = .None
+    /// The picture that fills the window.
+    large: Option<draw.Drawing> = .None
+    /// The pointer is over a link.
+    over: bool = false
+    /// Something happened that the last drawing may not show: it was made before the text was laid out again.
+    stale: bool = true
+    /// The folder with the app's fonts and pictures.
+    assets: str = ""
+    /// Milliseconds since 1970, set by the window loop. Pages are stamped with it.
+    wall_ms: u64 = 0
+    /// Whether macOS is dark, and what `--theme` asked for.
+    system_dark: bool = true
+    forced_dark: Option<bool> = .None
+    width: f32
+    height: f32
+    look: theme.Theme = theme.Theme.dark()
+    kind: Type
+}
+
+pub fn State.new(move book: core.Book, move kind: Type, width: f32, height: f32) -> State {
+    let s = State { book: move book, pane: Pane { reader: Reader.empty() }, kind: move kind, width, height }
+    s.apply_appearance()
+    s.refresh_rail()
+    let here = s.book.current
+    if s.book.has(here) { s.show_page(here, .None) }
+    s
+}
+
+// Sizes. The main area is everything right of the sidebar; the bar is above it.
+
+pub fn State.side_width(s: State) -> f32 { if s.sidebar { rail_width(s.look, s.width) } else { 0.0 } }
+
+pub fn State.main_width(s: State) -> f32 { std.num.max(s.width - s.side_width(), 0.0) }
+
+/// Where the page's column starts in the main area, and how wide it is.
+pub fn State.column(s: State) -> (f32, f32) {
+    let sp = s.look.space
+    let room = s.main_width()
+    let side = if room < sp.narrow { sp.side_narrow } else { sp.side }
+    let most = std.num.max(room - 2.0 * side, 120.0)
+    let wide = if s.book.wide { most } else { std.num.min(sp.column, most) }
+    (std.num.max(((room - wide) / 2.0).floor(), 0.0), wide)
+}
+
+pub fn State.text_width(s: State) -> f32 { s.column().1 }
+
+/// The height below the bar.
+pub fn State.view_height(s: State) -> f32 { std.num.max(s.height - s.look.space.bar, 0.0) }
+
+/// The part of the window that takes the keyboard for the text.
+pub fn State.note_field(_s: State) -> ui.Id { ui.key("root").child("app").child("main").child("work") }
+
+pub fn State.resize(mut s: State, width: f32, height: f32) {
+    if width != s.width || height != s.height { s.stale = true }
+    s.width = width
+    s.height = height
+}
+
+pub fn State.mark_dirty(mut s: State) {
+    s.dirty = true
+    s.changes += 1
+}
+
+priv fn State.wants_dark(s: State) -> bool {
+    if s.forced_dark is .Some(d) { return d }
+    match s.book.appearance { "light" => false, "dark" => true, _ => s.system_dark }
+}
+
+/// Puts on the look that the book, the system or `--theme` asks for.
+pub fn State.apply_appearance(mut s: State) {
+    let dark = s.wants_dark()
+    if s.look.dark == dark { return }
+    s.look = if dark { theme.Theme.dark() } else { theme.Theme.light() }
+    s.kind.kit.look = if dark { theme.Theme.dark() } else { theme.Theme.light() }
+    s.pane.reader.dress()
+}
+
+/// The draft of page `id`, with the text the book has now.
+priv fn State.draft_for(mut s: State, id: u64) -> u64 {
+    let body = s.book.body(id)
+    if s.drafts.find_index({ d => d.id == id }) is .Some(i) {
+        s.drafts[i].sync(body)
+        return i
+    }
+    s.drafts.push(Draft.new(id, body))
+    s.drafts.len() - 1
+}
+
+/// Writes a draft into the book.
+fn State.store_draft(mut s: State, i: u64) {
+    let id = s.drafts[i].id
+    let text = s.drafts[i].doc.to_str()
+    if s.book.body(id) == text { return }
+    s.book.set_body(id, text)
+    s.book.stamp(id, s.wall_ms)
+    s.mark_dirty()
+}
+
+/// Makes sure the book has what was typed, before the book is changed some other way.
+pub fn State.flush_draft(mut s: State) { if s.open_draft() is .Some(i) { s.store_draft(i) } }
+
+/// Call after changing the book other than through the text: marks it changed and brings everything derived up to date.
+pub fn State.touch(mut s: State) {
+    s.mark_dirty()
+    s.apply_appearance()
+    if s.screen == .Page {
+        if s.book.has(s.book.current) {
+            let was = s.open_draft() is .Some(_)
+            let i = s.draft_for(s.book.current)
+            if was {
+                // Links may lead somewhere else now.
+                s.pane.shown = Shown {}
+                s.show_draft(i)
+            }
+        } else { s.leave_page() }
+    }
+    s.refresh_rail()
+    s.refresh_head()
+    s.refresh_grid()
+    s.refresh_write()
+}
+
+priv fn State.leave_page(mut s: State) {
+    s.stop_writing()
+    s.screen = .Home
+    s.book.current = 0
+    s.pane = Pane { reader: Reader.empty() }
+}
+
+priv fn State.here(s: State) -> Place {
+    Place { screen: s.screen, id: s.book.current, spot: if s.screen == .Page { s.pane.reader.spot() } else { Spot {} } }
+}
+
+/// Puts page `id` on screen, without touching the history.
+priv fn State.show_page(mut s: State, id: u64, spot: Option<Spot>) {
+    s.stop_writing()
+    s.screen = .Page
+    s.book.current = id
+    s.reveal(id)
+    s.over = false
+    s.large = .None
+    let i = s.draft_for(id)
+    s.refresh_head()
+    s.refresh_grid()
+    s.refresh_write()
+    let page = make_page(s.drafts[i].note, id, s.book, .None)
+    let head = head_height(s) + grid_height(s)
+    s.pane = Pane { reader: Reader.open(move page, s.drafts[i].doc.len() == 0, head, s.view_height(), s.look), shown: Shown { rev: .Some(s.drafts[i].doc.rev()) } }
+    if spot is .Some(at) { s.pane.reader.goal = .Some(at.find_in(s.pane.reader.prints)) }
+}
+
+/// Opens a page and remembers the way back.
+pub fn State.go(mut s: State, id: u64) {
+    if !s.book.has(id) || (s.screen == .Page && s.book.current == id) { return }
+    s.history.leave(s.here())
+    s.show_page(id, .None)
+    s.mark_dirty()
+}
+
+priv fn State.show_screen(mut s: State, screen: Screen) {
+    if screen == .Page {
+        s.go(s.book.current)
+        return
+    }
+    if s.screen == screen { return }
+    s.history.leave(s.here())
+    s.stop_writing()
+    s.screen = screen
+    s.over = false
+    if screen == .Home {
+        s.book.current = 0
+        s.mark_dirty()
+    }
+    s.enter_screen()
+}
+
+priv fn State.travel(mut s: State, back: bool) {
+    let now = s.here()
+    let to = s.history.travel(now, back) ?? return
+    if to.screen == .Page && s.book.has(to.id) { s.show_page(to.id, .Some(to.spot)) } else {
+        s.stop_writing()
+        s.screen = if to.screen == .Page { .Home } else { to.screen }
+        if s.screen == .Home { s.book.current = 0 }
+        s.enter_screen()
+    }
+    s.mark_dirty()
+}
+
+priv fn State.follow_link(mut s: State, row: u64, cell: u64, mark: u64) {
+    if row >= s.pane.reader.rows.len() { return }
+    let b = s.pane.reader.page.note.blocks.get_view(s.pane.reader.rows[row].block) ?? return
+    let link = if cell == 0 {
+        if mark >= b.text.marks.len() { return }
+        b.text.marks[mark].link.clone()
+    } else {
+        if cell > b.cells.len() || mark >= b.cells[cell - 1].marks.len() { return }
+        b.cells[cell - 1].marks[mark].link.clone()
+    }
+    match link {
+        .Web { url } => { s.errands.url = url }
+        .Note { target } => { if page_of(target) is .Some(id) { s.go(id) } }
+        _ => ()
+    }
+}
+
+/// Lays out what the next frame needs.
+pub fn State.prepare(mut s: State) needs { Ruler } {
+    if s.screen == .Page {
+        let (width, view) = (s.text_width(), s.view_height())
+        s.pane.reader.set_head(head_height(s) + grid_height(s))
+        s.pane.reader.prepare(width, view, s.pics, s.kind, s.look)
+        s.mark_draft()
+        s.pane.reader.want_pictures(mut s.pics)
+    }
+    for path in s.head_pictures() { s.pics.want(path) }
+}
+
+pub fn State.picture_changed(mut s: State, path: str) { s.pane.reader.picture_changed(path) }
+
+pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.stale = true
+    match move msg {
+        .Go { id } => s.go(id)
+        .Show { screen } => s.show_screen(screen)
+        .Travel { back } => s.travel(back)
+        .Sidebar => { s.sidebar = !s.sidebar }
+        .ScrollNote { dy } => {
+            s.pane.pointed = .None
+            let _ = s.pane.reader.list.scroll_by(dy)
+        }
+        .Follow { row, cell, mark } => s.follow_link(row, cell, mark)
+        .Over { on } => { s.over = on }
+        .Fold { group } => s.pane.reader.fold(group, s.view_height(), s.look)
+        .Copy { block } => {
+            if block < s.pane.reader.page.note.blocks.len() {
+                s.errands.clip = .Some(s.pane.reader.page.note.blocks[block].text.plain.clone())
+                s.pane.copied = .Some(block)
+                cmds.after(std.time.millis(1200), .CopyDone)
+            }
+        }
+        .CopyDone => { s.pane.copied = .None }
+        .Point { row, x, y } => {
+            s.pane.pointed = .None
+            if row < s.pane.reader.rows.len() && s.pane.reader.rows[row].extra.picture is .Some(d) && d.spot_at(x, y) is .Some(n) { s.pane.pointed = .Some((row, n)) }
+        }
+        .Unpoint => { s.pane.pointed = .None }
+        .Enlarge { row } => {
+            if row < s.pane.reader.rows.len() { s.large = s.pane.reader.rows[row].extra.picture.clone() }
+            s.pane.pointed = .None
+        }
+        .Shrink => { s.large = .None }
+        .Edit { op } => {
+            // Held from this moment, so that the letting go is heard even before the next frame.
+            if op is .Press { .. } { s.pane.press.held = true } else if op is .Release { s.pane.press.held = false }
+            if op is .Leave { cmds.focus(ui.Id.none()) }
+            if s.screen == .Page { s.ops.push(op.clone()) }
+        }
+        .Tick { start } => { if s.screen == .Page { s.ops.push(.Tick { start }) } }
+        .Rail { msg: m } => s.on_rail(move m, mut cmds)
+        .Head { msg: m } => s.on_head(move m, mut cmds)
+        .Grid { msg: m } => s.on_grid(move m, mut cmds)
+        .Write { msg: m } => s.on_write(move m, mut cmds)
+    }
+    cmds
+}
+
+/// The window's own keys. The text's keys come first while it has the keyboard.
+priv fn draw_keys(s: State, mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: '\\' }, cmd, .Sidebar)
+    v.key(.Char { ch: '[' }, cmd, .Travel { back: true })
+    v.key(.Char { ch: ']' }, cmd, .Travel { back: false })
+    if s.screen != .Page { return }
+    if !s.pane.editing && s.open_draft() is .Some(_) {
+        v.key(.Char { ch: 'z' }, cmd, .Edit { op: .Undo })
+        v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Edit { op: .Redo })
+    }
+    let page = s.view_height() * 0.9
+    v.key(.Up, plain, .ScrollNote { dy: -60.0 })
+    v.key(.Down, plain, .ScrollNote { dy: 60.0 })
+    v.key(.PageUp, plain, .ScrollNote { dy: -page })
+    v.key(.PageDown, plain, .ScrollNote { dy: page })
+    v.key(.Home, plain, .ScrollNote { dy: -1.0e7 })
+    v.key(.End, plain, .ScrollNote { dy: 1.0e7 })
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    draw_keys(s, mut v)
+    let ground = v.style(ui.Style { bg: .Some(rgb(s.look.color.paper)) })
+    v.stack("root", ui.Box { h: .Fill, style: ground }) { mut v =>
+        v.row("app", ui.Box { h: .Fill }) { mut v =>
+            if s.sidebar { v.col("rail", ui.Box { w: .Fixed(s.side_width()), h: .Fill }) { mut v => draw_rail(s, mut v) } }
+            v.col("main", ui.Box { w: .Fixed(s.main_width()), h: .Fill }) { mut v =>
+                v.stack("bar", ui.Box { h: .Fixed(s.look.space.bar) }) { mut v => draw_bar(s, mut v) }
+                v.stack("work", ui.Box { h: .Fill }) { mut v =>
+                    if s.screen == .Page {
+                        draw_reader(s, mut v)
+                        draw_write(s, mut v)
+                    } else { draw_rail_screen(s, mut v) }
+                }
+                if s.screen == .Page { v.on_input() { move e => note_input(s, e) } }
+            }
+        }
+        draw_rail_over(s, mut v)
+        draw_head_over(s, mut v)
+        draw_grid_over(s, mut v)
+        draw_write_over(s, mut v)
+        if s.large is .Some(d) { draw_large(s, d, mut v) }
+    }
+}

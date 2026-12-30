@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.27"
+    members: ["app", "lib/core", "lib/draw", "lib/kit", "lib/note", "lib/rich", "lib/theme", "tools/gallery"]
+}

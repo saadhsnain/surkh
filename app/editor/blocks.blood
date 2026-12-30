@@ -1,0 +1,985 @@
+/// Lines as blocks: what Enter, Backspace, Tab and the signs typed at a line's start do, and what is cut, copied and
+/// pasted.
+namespace surkh
+
+/// How long the quote signs are that `line` starts with.
+fn quote_length(line: view str, levels: u64) -> u64 {
+    let (at, n) = (0u64, 0u64)
+    while n < levels {
+        let i = at
+        while i < line.len() && line.byte(i) == ' ' { i += 1 }
+        if i >= line.len() || line.byte(i) != '>' { break }
+        at = if i + 1 < line.len() && line.byte(i + 1) == ' ' { i + 2 } else { i + 1 }
+        n += 1
+    }
+    at
+}
+
+/// The quote signs of block `bi`, as they are written.
+fn Draft.quote_signs(d: Draft, bi: u64) -> str {
+    let b = d.note.blocks.get_view(bi) ?? return ""
+    let line = d.doc.text()[b.start..b.end].clone()
+    line[0..quote_length(line, b.quote)].clone()
+}
+
+/// Everything in front of block `bi`'s words: quote, indentation and signs.
+priv fn Draft.signs(d: Draft, bi: u64) -> str {
+    let b = d.note.blocks.get_view(bi) ?? return ""
+    d.doc.text()[b.start..d.content(bi).0]
+}
+
+priv fn Draft.has_words(d: Draft, bi: u64) -> bool {
+    let (from, to) = d.content(bi)
+    from < to
+}
+
+/// An empty line without any sign.
+priv fn Draft.is_bare(d: Draft, bi: u64) -> bool {
+    let b = d.note.blocks.get_view(bi) ?? return false
+    b.kind is .Para && b.marker is .None && b.quote == 0 && b.text.plain.is_empty()
+}
+
+/// Takes block `bi`'s line out, with one of the breaks beside it.
+priv fn Draft.drop_block(mut d: Draft, bi: u64) {
+    let b = d.note.blocks.get_view(bi) ?? return
+    let (start, end) = (b.start, b.end)
+    let src = d.doc.text()
+    let next = note.next_line(src, end)
+    if next > end { d.put(start, next, "") }
+    else if start > 0 {
+        let from = start - 1
+        if from > 0 && src.byte(from - 1) == '\r' { from -= 1 }
+        d.put(from, end, "")
+    } else { d.put(start, end, "") }
+}
+
+// Numbered lists.
+
+/// Where `at` is after the digits `from..to` became `n` bytes.
+priv fn shifted(at: u64, from: u64, to: u64, n: u64) -> u64 { if at >= to { at - (to - from) + n } else { at } }
+
+/// Gives the numbers of the list around block `at` the digits they are shown with.
+priv fn Draft.renumber(mut d: Draft, at: u64) {
+    let n = d.note.blocks.len()
+    if n == 0 { return }
+    let i = std.num.min(at, n - 1)
+    while i > 0 && d.note.blocks[i - 1].depth > 0 { i -= 1 }
+    while i < d.note.blocks.len() {
+        let b = d.note.blocks.get_view(i) ?? break
+        if i > at + 1 && b.depth == 0 { break }
+        if b.marker is .Number { n } {
+            let (from, to) = (b.start, b.end)
+            let src = d.doc.text()
+            let j = from + quote_length(src[from..to], b.quote)
+            while j < to && (src.byte(j) == ' ' || src.byte(j) == '\t') { j += 1 }
+            let k = j
+            while k < to && std.text.is_ascii_digit(src.byte(k)) { k += 1 }
+            let want = "$n"
+            if k > j && src[j..k] != want {
+                let was = d.sel
+                d.put(j, k, want.clone())
+                let w = want.len()
+                d.place(shifted(was.anchor, j, k, w), shifted(was.caret, j, k, w))
+            }
+        }
+        i += 1
+    }
+}
+
+/// A list that lost or gained its first item counts from one again.
+priv fn Draft.restart_list(mut d: Draft, bi: u64) {
+    let b = d.note.blocks.get_view(bi) ?? return
+    let .Number { n } = b.marker else { return }
+    if n == 1 { return }
+    let depth = b.depth
+    for k in 0..bi {
+        let p = d.note.blocks.get_view(bi - 1 - k) ?? break
+        if p.depth < depth { break }
+        if p.depth == depth {
+            if p.marker is .Number { .. } { return }
+            break
+        }
+    }
+    let src = d.doc.text()
+    let j = b.start + quote_length(src[b.start..b.end], b.quote)
+    while j < b.end && (src.byte(j) == ' ' || src.byte(j) == '\t') { j += 1 }
+    let k = j
+    while k < b.end && std.text.is_ascii_digit(src.byte(k)) { k += 1 }
+    if k == j { return }
+    let was = d.sel
+    d.put(j, k, "1")
+    d.place(shifted(was.anchor, j, k, 1), shifted(was.caret, j, k, 1))
+}
+
+// What typing at the start of a line turns it into.
+
+/// `[] ` makes a to-do, three back ticks a code block, and three dashes a divider.
+fn Draft.shortcuts(mut d: Draft, typed: str) {
+    if typed == ";" || typed == ">" { d.keep_letters(typed) }
+    let at = d.sel.caret
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_view(bi) ?? return
+    let end = d.line_break()
+    if typed == "`" && b.kind is .Code {
+        // Three ticks on a line of their own, still open: the closing ones are added, and the cursor goes between.
+        let (from, to) = note.line_around(d.doc.text(), b.start)
+        let line = d.doc.text()[from..to].clone()
+        let quote = quote_length(line, b.quote)
+        if line[quote..].trim_view() != "```" || at != to { return }
+        let signs = line[0..quote]
+        d.put(at, at, "$end$signs$end$signs```")
+        let to = at + end.len() + signs.len()
+        d.place(to, to)
+        d.fence = .Some(to)
+        return
+    }
+    if typed == "-" && b.kind is .Rule && b.marker is .None {
+        let line = d.doc.text()[b.start..b.end].clone()
+        let quote = quote_length(line, b.quote)
+        if line[quote..] != "---" { return }
+        let signs = line[0..quote]
+        d.put(b.end, b.end, "$end$signs")
+        return
+    }
+    if typed != " " || !(b.kind is .Para) { return }
+    let (from, to) = d.content(bi)
+    if at <= from || at > to { return }
+    let before = d.doc.text()[from..at]
+    let start = if b.marker is .Bullet { b.start + d.quote_signs(bi).len() } else { from }
+    if (b.marker is .None || b.marker is .Bullet) && (before == "[] " || before == "[ ] ") {
+        let indent: str = ""
+        while b.start + d.quote_signs(bi).len() + indent.len() < from && d.doc.text().byte(b.start + d.quote_signs(bi).len() + indent.len()) == ' ' { indent.push(" ") }
+        let first = b.start + d.quote_signs(bi).len() + indent.len()
+        let sign = "- [ ] "
+        d.put(if b.marker is .None { from } else { std.num.min(first, start) }, at, sign)
+    }
+}
+
+// Enter.
+
+pub fn Draft.enter(mut d: Draft) {
+    if d.named_language() || d.ate_fence_key() { return }
+    d.enter_in()
+    d.land()
+}
+
+/// Puts the cursor on a new line under the code or table it is in. Elsewhere it does nothing.
+pub fn Draft.leave_block(mut d: Draft) {
+    let bi = d.note.block_of(d.sel.caret)
+    let b = d.note.blocks.get_cloned(bi) ?? return
+    if is_text(b.kind) { return }
+    d.begin(.Nothing)
+    d.fence = .None
+    d.pending = .None
+    let end = d.line_break()
+    let quote = d.quote_signs(bi)
+    let close: str = ""
+    if b.kind is .Code && d.last_place(bi) == b.end {
+        // Code whose last line of ticks is missing would take in what comes after it.
+        let line = d.doc.text()[b.start..b.end].clone()
+        let from = quote_length(line, b.quote)
+        let to = from
+        while to < line.len() && (line.byte(to) == '`' || line.byte(to) == '~') { to += 1 }
+        close = "$end$quote${line[from..to]}"
+    }
+    d.put(b.end, b.end, "$close$end$quote")
+    let to = b.end + close.len() + end.len() + quote.len()
+    d.place(to, to)
+}
+
+priv fn Draft.enter_in(mut d: Draft) {
+    d.begin(.Nothing)
+    d.pending = .None
+    if d.has_selection() { d.remove(d.low(), d.high()) }
+    let at = d.sel.caret
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_cloned(bi) ?? return
+    let end = d.line_break()
+    let quote = d.quote_signs(bi)
+    if b.kind is .Rule | .Embed {
+        d.put(b.end, b.end, "$end$quote")
+        return
+    }
+    if b.kind is .Table { .. } {
+        d.cell_enter(bi)
+        return
+    }
+    if b.kind is .Code && b.text.plain.ends_with("\n\n") && at == d.last_place(bi) {
+        // Enter on a second empty line at the end: the code is finished.
+        let places = b.places(0)
+        d.put(places[b.text.plain.len() - 2], at, "")
+        d.leave_block()
+        return
+    }
+    if !is_text(b.kind) {
+        let src = d.doc.text()
+        if at == b.start {
+            d.put(at, at, "$quote$end")
+            return
+        }
+        if at == b.end && !(b.kind is .Code) {
+            d.put(at, at, "$end$quote")
+            return
+        }
+        // A new line of code keeps the indentation of the one above.
+        let (from, _) = note.line_around(src, at)
+        let i = from + quote_length(src[from..at], b.quote)
+        let j = i
+        while j < at && (src.byte(j) == ' ' || src.byte(j) == '\t') { j += 1 }
+        let indent = src[i..j]
+        d.put(at, at, "$end$quote$indent")
+        return
+    }
+    if b.kind is .Title {
+        let line = d.letters(bi)
+        let i = index_in(line, at)
+        let tail = note.Line { glyphs: [line.glyphs[k].clone() for k in i..line.glyphs.len()], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+        let (right, _) = note.serialize(tail)
+        let (_, to) = d.content(bi)
+        let cut = if i < line.glyphs.len() { line.glyphs[i].from } else { to }
+        d.put(cut, to, "")
+        let p = d.note.blocks.get_view(bi) ?? return
+        let stop = p.end
+        d.put(stop, stop, "$end$quote$right")
+        let to = stop + end.len() + quote.len()
+        d.place(to, to)
+        return
+    }
+    let (from, to) = d.content(bi)
+    let line = d.letters(bi)
+    let empty = d.doc.text()[from..to].trim_view().is_empty()
+    let signs = d.signs(bi)
+    if empty {
+        // An empty item leaves its list, a nested one moves out, and an empty quote line ends the quote.
+        if b.marker != .None {
+            if b.depth > 1 + d.quote_depth(bi) { d.indent(true) } else { d.put(b.start + quote.len(), to, "") }
+            d.renumber(bi)
+            return
+        }
+        if b.kind is .Heading { .. } {
+            d.put(b.start + quote.len(), to, "")
+            return
+        }
+        if b.quote > 0 {
+            d.put(b.start + quote_length(quote, b.quote - 1), to, "")
+            return
+        }
+    }
+    let i = index_in(line, at)
+    // What the next line starts with.
+    let next = quote.clone()
+    let body = signs[quote.len()..]
+    let indent: str = ""
+    while indent.len() < body.len() && (body.byte(indent.len()) == ' ' || body.byte(indent.len()) == '\t') { indent.push(body[indent.len()..indent.len() + 1]) }
+    match b.marker {
+        .None => { if b.depth > 0 && b.kind is .Para { next.push(indent) } }
+        .Bullet => next.push("$indent${body[indent.len()..indent.len() + 1]} ")
+        .Number { n } => {
+            let mark: str = if body.contains(")") { ")" } else { "." }
+            next.push("$indent${n + 1}$mark ")
+        }
+        .Task { .. } => next.push("$indent${body[indent.len()..indent.len() + 1]} [ ] ")
+    }
+    if i == 0 && !line.glyphs.is_empty() {
+        // At the start of a line, a new one opens above and the cursor stays with its words.
+        let above = if b.marker is .None { quote.clone() } else if b.marker is .Number { n } { "$quote$indent$n. " } else { next.clone() }
+        let back = at - b.start
+        let shift = above.len() + end.len()
+        d.put(b.start, b.start, "$above$end")
+        d.place(b.start + shift + back, b.start + shift + back)
+        d.renumber(bi)
+        return
+    }
+    let head = note.Line { glyphs: [line.glyphs[k].clone() for k in 0..i], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+    let tail = note.Line { glyphs: [line.glyphs[k].clone() for k in i..line.glyphs.len()], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+    let (left, _) = note.serialize(head)
+    let (right, spots) = note.serialize(tail)
+    // What is behind the words, such as a backslash, goes down with them.
+    let rest = d.doc.text()[to..b.end]
+    let start = from + left.len() + end.len() + next.len()
+    d.splice(from, b.end, "$left$end$next$right$rest")
+    let to = start + (if spots.is_empty() { 0 } else { spots[0].0 })
+    d.place(to, to)
+    d.renumber(bi + 1)
+}
+
+/// How many lists the quote of block `bi` is in itself.
+priv fn Draft.quote_depth(d: Draft, bi: u64) -> u64 {
+    let b = d.note.blocks.get_view(bi) ?? return 0
+    match b.group { .Some(g) => d.note.groups[g].depth, .None => 0 }
+}
+
+// Backspace and Delete.
+
+/// Puts the words of block `low` behind those of block `bi`, and takes its line out.
+priv fn Draft.join(mut d: Draft, bi: u64, low: u64) {
+    let line = d.letters(bi)
+    let more = d.letters(low)
+    let n = line.glyphs.len()
+    let (from, _) = d.content(bi)
+    line.join(move more)
+    let (out, spots) = note.serialize(line)
+    let b = d.note.blocks.get_view(low) ?? return
+    let stop = b.end
+    d.splice(from, stop, out)
+    let to = from + (if spots.is_empty() { 0 } else if n == 0 { spots[0].0 } else { spots[std.num.min(n, spots.len()) - 1].1 })
+    d.place(to, to)
+}
+
+priv fn Draft.backspace(mut d: Draft, by: Reach) {
+    let at = d.sel.caret
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_view(bi) ?? return
+    if b.kind is .Rule | .Embed {
+        let prev = bi
+        d.drop_block(bi)
+        let to = if prev == 0 { d.first_place(0) } else { d.last_place(prev - 1) }
+        d.place(to, to)
+        return
+    }
+    if b.kind is .Table { .. } {
+        d.cell_erase(bi, true, by)
+        return
+    }
+    if is_source(b.kind) {
+        // The fences of a block of code hold it together.
+        if at <= d.first_place(bi) {
+            if b.kind is .Code && b.text.plain.is_empty() {
+                let quote = d.quote_signs(bi)
+                d.put(b.start, b.end, quote.clone())
+                return
+            }
+            d.go_before(bi)
+            return
+        }
+        let to = d.beside(at, true, by)
+        d.put(to, at, "")
+        return
+    }
+    let line = d.letters(bi)
+    let i = index_in(line, at)
+    if i > 0 {
+        d.cut_letters(bi, step_in(line, i, true, by), i)
+        return
+    }
+    let (from, _) = d.content(bi)
+    let quote = d.quote_signs(bi)
+    let start = b.start + quote.len()
+    if b.kind is .Title {
+        // The box goes, and its words stay as a quote.
+        let words = if from < b.end { d.doc.text()[from..b.end].clone() } else { "" }
+        d.put(start, b.end, words)
+        d.place(start, start)
+        return
+    }
+    if b.marker != .None || b.kind is .Heading { .. } || start < from {
+        // First the block becomes plain text.
+        let was = b.marker
+        d.put(start, from, "")
+        d.place(start, start)
+        if was is .Number { .. } && bi + 1 < d.note.blocks.len() { d.restart_list(bi + 1) }
+        return
+    }
+    if b.quote > 0 {
+        let keep = b.start + quote_length(quote, b.quote - 1)
+        d.put(keep, start, "")
+        d.place(keep, keep)
+        return
+    }
+    if bi == 0 { return }
+    let p = d.note.blocks.get_view(bi - 1) ?? return
+    if d.is_bare(bi - 1) {
+        let back = at - b.start
+        let to = p.start + back
+        d.drop_block(bi - 1)
+        d.place(to, to)
+        return
+    }
+    if p.kind is .Rule | .Embed {
+        let to = p.start + (at - b.start)
+        d.drop_block(bi - 1)
+        d.place(to, to)
+        return
+    }
+    if !is_text(p.kind) || p.kind is .Title && !d.has_words(bi - 1) {
+        // Code and tables are never joined with; an empty line under them goes.
+        if !d.has_words(bi) { d.drop_block(bi) }
+        let to = d.last_place(bi - 1)
+        d.place(to, to)
+        return
+    }
+    d.join(bi - 1, bi)
+    d.renumber(bi - 1)
+}
+
+/// The cursor goes to the end of the block before `bi`.
+priv fn Draft.go_before(mut d: Draft, bi: u64) {
+    if bi == 0 { return }
+    let to = d.last_place(bi - 1)
+    d.sel = ui.doc.Selection { anchor: to, caret: to }
+}
+
+/// Takes letters `x..y` out of block `bi`, with the signs that have nothing left to hold.
+priv fn Draft.cut_letters(mut d: Draft, bi: u64, x: u64, y: u64) {
+    let line = d.letters(bi)
+    let kept = note.Line { glyphs: [line.glyphs[k].clone() for k in 0..line.glyphs.len() if k < x || k >= y], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+    let at = d.rewrite(bi, kept)
+    let to = if at.is_empty() { d.content(bi).0 } else if x == 0 { at[0].0 } else { at[std.num.min(x, at.len()) - 1].1 }
+    let to = d.settle(to)
+    d.place(to, to)
+}
+
+priv fn Draft.delete_forward(mut d: Draft, by: Reach) {
+    let at = d.sel.caret
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_view(bi) ?? return
+    if b.kind is .Table { .. } {
+        d.cell_erase(bi, false, by)
+        return
+    }
+    if is_source(b.kind) {
+        if at >= d.last_place(bi) { return }
+        let to = d.beside(at, false, by)
+        d.put(at, to, "")
+        return
+    }
+    if is_text(b.kind) {
+        let line = d.letters(bi)
+        let i = index_in(line, at)
+        if i < line.glyphs.len() {
+            d.cut_letters(bi, i, step_in(line, i, false, by))
+            return
+        }
+    }
+    if bi + 1 >= d.note.blocks.len() { return }
+    let q = d.note.blocks.get_view(bi + 1) ?? return
+    if d.is_bare(bi + 1) || q.kind is .Rule | .Embed {
+        d.drop_block(bi + 1)
+        d.place(std.num.min(at, d.doc.len()), std.num.min(at, d.doc.len()))
+        return
+    }
+    if d.is_bare(bi) {
+        let start = b.start
+        let lead = q.lead.to_u64()
+        d.drop_block(bi)
+        let to = d.settle(start + lead)
+        d.place(to, to)
+        return
+    }
+    if is_text(b.kind) && is_text(q.kind) && !(q.kind is .Title) {
+        d.join(bi, bi + 1)
+        d.renumber(bi)
+    }
+}
+
+pub fn Draft.erase(mut d: Draft, back: bool, by: Reach) {
+    d.erase_in(back, by)
+    d.land()
+}
+
+priv fn Draft.erase_in(mut d: Draft, back: bool, by: Reach) {
+    d.pending = .None
+    if d.has_selection() {
+        d.cut()
+        return
+    }
+    d.begin(if by is .Word { .Nothing } else { .Erasing })
+    if back { d.backspace(by) } else { d.delete_forward(by) }
+}
+
+/// Deletes from the cursor to the start of its line, or to its end.
+pub fn Draft.erase_line(mut d: Draft, back: bool) {
+    d.erase_line_in(back)
+    d.land()
+}
+
+priv fn Draft.erase_line_in(mut d: Draft, back: bool) {
+    if d.has_selection() {
+        d.cut()
+        return
+    }
+    let at = d.sel.caret
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_view(bi) ?? return
+    d.begin(.Nothing)
+    if is_text(b.kind) {
+        let line = d.letters(bi)
+        let i = index_in(line, at)
+        let (x, y) = if back { (0u64, i) } else { (i, line.glyphs.len()) }
+        if x < y { d.cut_letters(bi, x, y) } else if back { d.backspace(.Letter) } else { d.delete_forward(.Letter) }
+        return
+    }
+    if b.kind is .Table { .. } {
+        let cells = d.cells(bi)
+        let c = cells[cell_index(cells, at)]
+        if if back { at > d.cell_settle(bi, c.from) } else { at < c.to } { d.cell_remove(bi, if back { c.from } else { at }, if back { at } else { c.to }) }
+        else if back { d.cell_erase(bi, true, .Letter) }
+        return
+    }
+    if is_source(b.kind) {
+        let (start, to) = note.line_around(d.doc.text(), at)
+        let from = std.num.min(start + quote_length(d.doc.text()[start..to], b.quote), at)
+        let (x, y) = if back { (from, at) } else { (at, to) }
+        if x < y { d.put(x, y, "") } else if back { d.backspace(.Letter) }
+        return
+    }
+    d.backspace(.Letter)
+}
+
+// A selection.
+
+/// What is left of block `bi` in front of `at`.
+priv fn Draft.kept_before(d: Draft, bi: u64, at: u64) -> str {
+    let b = d.note.blocks.get_view(bi) ?? return ""
+    let src = d.doc.text()
+    if at <= b.start { return "" }
+    if is_text(b.kind) {
+        let line = d.letters(bi)
+        let i = index_in(line, at)
+        let head = note.Line { glyphs: [line.glyphs[k].clone() for k in 0..i], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+        return "${d.signs(bi)}${note.serialize(head).0}"
+    }
+    if b.kind is .Rule | .Embed { return src[b.start..b.end] }
+    let kept = src[b.start..at].clone()
+    // Code that loses its end keeps the line that closes it.
+    if b.kind is .Code && at < b.end && !b.map.is_empty() {
+        let last = b.start + b.map[b.map.len() - 1].to_u64()
+        if last < b.end && at > b.start + b.map[0].to_u64() { kept.push(src[last..b.end]) }
+    }
+    kept
+}
+
+/// What is left of block `bi` behind `at`: the words, and the signs they would have alone.
+priv fn Draft.kept_after(d: Draft, bi: u64, at: u64) -> str {
+    let b = d.note.blocks.get_view(bi) ?? return ""
+    let src = d.doc.text()
+    if at >= b.end { return "" }
+    if b.kind is .Rule | .Embed { return src[b.start..b.end] }
+    if at <= b.start { return src[b.start..b.end] }
+    if b.kind is .Code && !b.map.is_empty() {
+        let first = b.start + b.map[0].to_u64()
+        let last = b.start + b.map[b.map.len() - 1].to_u64()
+        if at < last && at >= first { return "${src[b.start..first]}${src[at..b.end]}" }
+        return ""
+    }
+    src[at..b.end]
+}
+
+/// Takes out everything between `low` and `high`, and leaves whole blocks and whole signs.
+fn Draft.remove(mut d: Draft, start_at: u64, end_at: u64) {
+    let (low, high) = (start_at, end_at)
+    let (first, last) = (d.note.block_of(low), d.note.block_of(high))
+    let a = d.note.blocks.get_view(first) ?? return
+    let b = d.note.blocks.get_view(last) ?? return
+    if first == last {
+        if is_text(a.kind) {
+            let line = d.letters(first)
+            let (x, y) = (index_in(line, low), index_in(line, high))
+            if x < y { d.cut_letters(first, x, y) } else { d.place(low, low) }
+            return
+        }
+        if a.kind is .Rule | .Embed { return }
+        if a.kind is .Table { .. } { d.cell_remove(first, low, high) }
+        else { d.put(low, high, "") }
+        return
+    }
+    // A table that the choice only reaches into goes as a whole: half of one is no table.
+    if a.kind is .Table { .. } { low = a.start }
+    if b.kind is .Table { .. } { high = b.end }
+    let (start, stop) = (a.start, b.end)
+    let a_first = low <= d.first_place(first) && !(a.kind is .Rule | .Embed)
+    let b_all = high >= d.last_place(last) && !(b.kind is .Code && high < b.end && high < d.last_place(last))
+    let b_none = high <= d.first_place(last) && !(b.kind is .Rule | .Embed)
+    if a_first && b_all {
+        // Whole blocks leave one empty line.
+        d.put(start, stop, "")
+        d.place(start, start)
+        return
+    }
+    if a_first && b_none && is_text(b.kind) {
+        // The last block moves up with its own signs.
+        d.put(start, b.start, "")
+        let to = d.settle(d.content_at(start))
+        d.place(to, to)
+        return
+    }
+    if is_text(a.kind) && is_text(b.kind) && !(b.kind is .Title) {
+        let line = d.letters(first)
+        let other = d.letters(last)
+        let (x, y) = (index_in(line, low), index_in(other, high))
+        let joined = note.Line { glyphs: [line.glyphs[k].clone() for k in 0..x], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+        joined.join(note.Line { glyphs: [other.glyphs[k].clone() for k in y..other.glyphs.len()], links: [(l.0.clone(), l.1.clone()) for l in other.links] })
+        let (from, _) = d.content(first)
+        let (out, spots) = note.serialize(joined)
+        d.splice(from, stop, out)
+        let to = d.settle(from + (if spots.is_empty() { 0 } else if x == 0 { spots[0].0 } else { spots[std.num.min(x, spots.len()) - 1].1 }))
+        d.place(to, to)
+        d.renumber(first)
+        return
+    }
+    let kind = a.kind
+    let head = d.kept_before(first, low).clone()
+    let tail = d.kept_after(last, high).clone()
+    let end = d.line_break()
+    let between: str = if head.is_empty() || tail.is_empty() { "" } else { end }
+    d.splice(start, stop, "$head$between$tail")
+    // In code the closing fence is part of what stayed in front.
+    let to = d.settle(if is_source(kind) { std.num.min(low, start + head.len()) } else { start + head.len() })
+    d.place(to, to)
+}
+
+/// Where the words of the block at `at` begin.
+priv fn Draft.content_at(d: Draft, at: u64) -> u64 { d.content(d.note.block_of(at)).0 }
+
+/// The Markdown of the selection.
+pub fn Draft.selected(d: Draft) -> str {
+    let (low, high) = (d.low(), d.high())
+    if low == high { return "" }
+    let src = d.doc.text()
+    let (first, last) = (d.note.block_of(low), d.note.block_of(high))
+    let end = d.line_break()
+    let out: str = ""
+    for bi in first..=last {
+        let b = d.note.blocks.get_view(bi) ?? break
+        if bi > first { out.push(end) }
+        if is_text(b.kind) {
+            let line = d.letters(bi)
+            let x = if bi == first { index_in(line, low) } else { 0 }
+            let y = if bi == last { index_in(line, high) } else { line.glyphs.len() }
+            // Signs come along when the line's start and more than a part of its words are chosen.
+            let whole = x == 0 && (first != last || y == line.glyphs.len() && y > 0)
+            if bi == last && first != last && y == 0 && high <= d.first_place(bi) { continue }
+            if whole { out.push(d.signs(bi)) }
+            let part = note.Line { glyphs: [line.glyphs[k].clone() for k in x..y], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+            out.push(note.serialize(part).0)
+        } else if first == last && b.kind is .Table { .. } {
+            out.push(d.cells_between(bi, low, high))
+        } else if first == last && is_source(b.kind) {
+            out.push(d.code_between(bi, low, high))
+        } else {
+            let part = !(b.kind is .Table { .. })
+            let from = if part && bi == first && low > d.first_place(bi) { low } else { b.start }
+            let to = if part && bi == last && high < d.last_place(bi) { high } else { b.end }
+            if from > b.start && b.kind is .Code { out.push(src[b.start..d.first_place(bi)]) }
+            out.push(src[from..to])
+            if to < b.end && b.kind is .Code { out.push(src[d.last_place(bi)..b.end]) }
+        }
+    }
+    out
+}
+
+pub fn Draft.cut(mut d: Draft) {
+    d.cut_in()
+    d.land()
+}
+
+priv fn Draft.cut_in(mut d: Draft) {
+    if !d.has_selection() { return }
+    d.begin(.Nothing)
+    d.pending = .None
+    d.remove(d.low(), d.high())
+}
+
+/// Pasted text gets this file's line endings, and the quote it lands in.
+pub fn Draft.paste(mut d: Draft, text: str) {
+    d.paste_in(text)
+    d.land()
+}
+
+priv fn Draft.paste_in(mut d: Draft, text: str) {
+    if text.is_empty() { return }
+    d.begin(.Nothing)
+    d.pending = .None
+    let plain = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u{0}", "")
+    if d.has_selection() { d.remove(d.low(), d.high()) }
+    let at = d.sel.caret
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_view(bi) ?? return
+    let end = d.line_break()
+    let quote = d.quote_signs(bi)
+    let lines = [l.clone() for l in plain.split("\n")]
+    if b.kind is .Table { .. } {
+        d.cell_insert(bi, plain.trim().replace("\n", " ").replace("\t", " "))
+        return
+    }
+    // Code pasted into code must not end it. That changes the fences, so the block is looked up again.
+    if b.kind is .Code {
+        d.widen_fence(bi, plain)
+        d.paste_code(plain)
+        return
+    }
+    if b.kind is .Rule | .Embed {
+        let rows: str = ""
+        for l in lines { rows.push("$end$quote$l") }
+        d.put(b.end, b.end, rows)
+        return
+    }
+    if lines.len() == 1 || !is_text(b.kind) {
+        let joined: str = ""
+        for k in 0..lines.len() {
+            if k > 0 { joined.push("$end$quote") }
+            joined.push(lines[k])
+        }
+        d.put(at, at, joined)
+        let to = d.settle(d.sel.caret)
+        d.place(to, to)
+        return
+    }
+    let line = d.letters(bi)
+    let i = index_in(line, at)
+    let head = note.Line { glyphs: [line.glyphs[k].clone() for k in 0..i], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+    let tail = note.Line { glyphs: [line.glyphs[k].clone() for k in i..line.glyphs.len()], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+    let left = note.serialize(head).0
+    let right = note.serialize(tail).0
+    let read = note.read(plain)
+    let opening = read.blocks[0].clone()
+    let closing = read.blocks[read.blocks.len() - 1].clone()
+    let out: str = ""
+    // Code, a table or a divider needs lines of its own.
+    if i > 0 {
+        out.push(d.signs(bi))
+        out.push(left)
+        if !is_text(opening.kind) { out.push("$end$quote") }
+        // Signs of the first pasted line would be read as words in the middle of this one.
+        else if opening.lead > 0 {
+            let cut = lines[0][std.num.min(opening.lead.to_u64(), lines[0].len())..].clone()
+            lines[0] = cut
+        }
+    } else if opening.lead == 0 && is_text(opening.kind) && opening.marker is .None {
+        out.push(d.signs(bi))
+    } else {
+        out.push(quote)
+    }
+    for k in 0..lines.len() {
+        if k > 0 { out.push("$end$quote") }
+        out.push(lines[k])
+    }
+    let stop = out.len()
+    if !right.is_empty() {
+        if !is_text(closing.kind) { out.push("$end$quote") }
+        out.push(right)
+    }
+    let start = b.start
+    d.splice(start, b.end, out)
+    // Behind code or a table the cursor goes on to the words that followed.
+    let to = d.settle(start + stop + (if is_text(closing.kind) || right.is_empty() { 0 } else { end.len() + quote.len() }))
+    d.place(to, to)
+    d.renumber(d.note.block_of(to))
+}
+
+// Tab.
+
+/// Whether a block is a list item or a line under one.
+priv fn listed(b: note.Block) -> bool { b.depth > 0 }
+
+priv fn Draft.indent_of(d: Draft, bi: u64) -> u64 {
+    let b = d.note.blocks.get_view(bi) ?? return 0
+    let src = d.doc.text()
+    let from = b.start + quote_length(src[b.start..b.end], b.quote)
+    let i = from
+    while i < b.end && (src.byte(i) == ' ' || src.byte(i) == '\t') { i += 1 }
+    i - from
+}
+
+/// How wide the sign of list item `bi` is: what is under it must be indented by so much.
+priv fn Draft.sign_width(d: Draft, bi: u64) -> u64 {
+    let b = d.note.blocks.get_view(bi) ?? return 2
+    if !(b.marker is .Number { .. }) { return 2 }
+    let src = d.doc.text()
+    let i = b.start + quote_length(src[b.start..b.end], b.quote) + d.indent_of(bi)
+    let j = i
+    while j < b.end && std.text.is_ascii_digit(src.byte(j)) { j += 1 }
+    j - i + 2
+}
+
+/// Tab and Shift+Tab move list items, with what is under them. In code they indent lines.
+pub fn Draft.indent(mut d: Draft, back: bool) {
+    d.indent_in(back)
+    d.land()
+}
+
+priv fn Draft.indent_in(mut d: Draft, back: bool) {
+    let (low, high) = (d.low(), d.high())
+    let (first, last) = (d.note.block_of(low), d.note.block_of(high))
+    let b = d.note.blocks.get_view(first) ?? return
+    if b.kind is .Table { .. } {
+        d.cell_tab(first, back)
+        return
+    }
+    if is_source(b.kind) {
+        d.indent_code(back)
+        return
+    }
+    if !listed(b) {
+        let (from, _) = d.content(first)
+        if back {
+            let src = d.doc.text()
+            let n: u64 = 0
+            while n < 4 && from + n < b.end && src.byte(from + n) == ' ' { n += 1 }
+            if n > 0 {
+                d.begin(.Nothing)
+                let was = d.sel
+                d.put(from, from + n, "")
+                d.place(place_back(was.anchor, from, n), place_back(was.caret, from, n))
+            }
+        } else if low == high && at_words(d, first, low) { d.type_text("    ") }
+        return
+    }
+    let depth = b.depth
+    // By how much: to under the item above, or out to where the parent is.
+    let by: Option<u64> = .None
+    for k in 0..first {
+        let j = first - 1 - k
+        let p = d.note.blocks.get_view(j) ?? break
+        if !listed(p) && !(p.kind is .Para && p.text.plain.is_empty()) { break }
+        if p.marker is .None { continue }
+        if !back && p.depth == depth {
+            by = .Some(d.indent_of(j) + d.sign_width(j) - std.num.min(d.indent_of(first), d.indent_of(j) + d.sign_width(j)))
+            break
+        }
+        if !back && p.depth < depth { break }
+        if back && p.depth < depth {
+            by = .Some(d.indent_of(first) - std.num.min(d.indent_of(j), d.indent_of(first)))
+            break
+        }
+    }
+    let step = by ?? return
+    if step == 0 { return }
+    // The items below that hang under the chosen ones move with them.
+    let stop = last
+    let least = depth
+    for k in first..=last { if listed(d.note.blocks[k]) { least = std.num.min(least, d.note.blocks[k].depth) } }
+    while stop + 1 < d.note.blocks.len() && d.note.blocks[stop + 1].depth > least { stop += 1 }
+    d.begin(.Nothing)
+    let spaces: str = ""
+    for _ in 0..step { spaces.push(" ") }
+    let (anchor, caret) = (d.sel.anchor, d.sel.caret)
+    for k in first..=stop {
+        let j = stop - (k - first)
+        let q = d.note.blocks.get_view(j) ?? continue
+        if !listed(q) { continue }
+        let from = q.start + quote_length(d.doc.text()[q.start..q.end], q.quote)
+        if back {
+            let n = std.num.min(step, d.indent_of(j))
+            d.put(from, from + n, "")
+            anchor = place_back(anchor, from, n)
+            caret = place_back(caret, from, n)
+        } else {
+            d.put(from, from, spaces.clone())
+            if anchor >= from { anchor += step }
+            if caret >= from { caret += step }
+        }
+    }
+    d.place(anchor, caret)
+    if !back { d.restart_list(first) }
+    d.renumber(first)
+}
+
+priv fn at_words(d: Draft, bi: u64, at: u64) -> bool { at >= d.content(bi).0 }
+
+priv fn place_back(at: u64, from: u64, n: u64) -> u64 { if at <= from { at } else { std.num.max(at - std.num.min(n, at), from) } }
+
+priv fn Draft.indent_code(mut d: Draft, back: bool) {
+    let (low, high) = (d.low(), d.high())
+    if !back && low == high {
+        d.type_text("    ")
+        return
+    }
+    d.begin(.Nothing)
+    let quoted = d.note.blocks[d.note.block_of(low)].quote
+    let (anchor, caret) = (d.sel.anchor, d.sel.caret)
+    let stop = high
+    let at = note.line_around(d.doc.text(), low).0
+    loop {
+        let (start, to) = note.line_around(d.doc.text(), at)
+        let from = start + quote_length(d.doc.text()[start..to], quoted)
+        if back {
+            let n: u64 = 0
+            while n < 4 && from + n < to && d.doc.text().byte(from + n) == ' ' { n += 1 }
+            if n > 0 {
+                d.put(from, from + n, "")
+                anchor = place_back(anchor, from, n)
+                caret = place_back(caret, from, n)
+                stop = place_back(stop, from, n)
+            }
+        } else if from < to {
+            d.put(from, from, "    ")
+            if anchor >= from { anchor += 4 }
+            if caret >= from { caret += 4 }
+            stop += 4
+        }
+        let next = note.next_line(d.doc.text(), at)
+        if next >= stop || next == at { break }
+        at = next
+    }
+    d.place(anchor, caret)
+}
+
+/// What is chosen inside one table: the words of one cell as they are written, or whole cells with tabs between.
+priv fn Draft.cells_between(d: Draft, bi: u64, low: u64, high: u64) -> str {
+    let cells = d.cells(bi)
+    let b = d.note.blocks.get_view(bi) ?? return ""
+    let .Table { cols } = b.kind else { return "" }
+    let (first, last) = (cell_index(cells, low), cell_index(cells, high))
+    let out: str = ""
+    for k in first..=last {
+        if k > first { out.push(if k % cols == 0 { "\n" } else { "\t" }) }
+        let line = d.cell_letters(cells[k])
+        let x = if k == first { index_in(line, low) } else { 0 }
+        let y = if k == last { index_in(line, high) } else { line.glyphs.len() }
+        out.push(note.serialize(note.Line { glyphs: [line.glyphs[i].clone() for i in x..y], links: [(l.0.clone(), l.1.clone()) for l in line.links] }).0)
+    }
+    out
+}
+
+priv fn Draft.paste_code(mut d: Draft, text: str) {
+    let quote = d.quote_signs(d.note.block_of(d.sel.caret))
+    d.put(d.sel.caret, d.sel.caret, text.replace("\n", "${d.line_break()}$quote"))
+}
+
+/// Enter after three ticks and the name of a language, as in Markdown: the name moves up to the ticks.
+priv fn Draft.named_language(mut d: Draft) -> bool {
+    let from = d.fence ?? return false
+    let at = d.sel.caret
+    if d.has_selection() || at <= from { return false }
+    let b = d.note.blocks.get_cloned(d.note.block_of(at)) ?? return false
+    if !(b.kind is .Code) || !b.info.is_empty() || b.places(0)[0] != from { return false }
+    let name = d.doc.text()[from..at].clone()
+    if b.text.plain != name || !note.is_language(name) { return false }
+    let (line, _) = note.line_around(d.doc.text(), from)
+    let ticks = line - d.line_break().len()
+    d.fence = .None
+    d.begin(.Nothing)
+    d.put(from, at, "")
+    d.put(ticks, ticks, name)
+    d.place(from + name.len(), from + name.len())
+    d.land()
+    true
+}
+
+fn Draft.ate_fence_key(mut d: Draft) -> bool {
+    let just = d.fence == .Some(d.sel.caret) && !d.has_selection()
+    d.fence = .None
+    if !just { return false }
+    let b = d.note.blocks.get_view(d.note.block_of(d.sel.caret)) ?? return false
+    b.kind is .Code && b.text.plain.is_empty()
+}
+
+/// HTML that is typed, such as `&amp;` or `<br>`, stays the letters it was typed as.
+priv fn Draft.keep_letters(mut d: Draft, typed: str) {
+    let at = d.sel.caret
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_view(bi) ?? return
+    if !is_text(b.kind) { return }
+    let before = d.doc.text()[d.content(bi).0..at].clone()
+    for sign in ["&amp;", "&lt;", "&gt;", "&quot;", "&#39;", "&nbsp;", "<br>", "</u>"] {
+        if !sign.ends_with(typed) || !before.ends_with(sign) { continue }
+        let start = at - sign.len()
+        if start > 0 && d.doc.text().byte(start - 1) == '\\' { return }
+        // Code shows everything as it is.
+        for g in d.letters(bi).glyphs { if g.bits & note.CODE != 0 && g.from <= start && start < g.to { return } }
+        d.put(start, start, "\\")
+        d.place(at + 1, at + 1)
+        return
+    }
+}

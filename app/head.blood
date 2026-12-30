@@ -1,0 +1,427 @@
+/// The bar above the page and the head over its text: cover, icon, title, intro and a row's properties.
+/// What is cached and what messages do. Drawing is in `head_draw` and `head_menus`, typing in `head_edit`.
+namespace surkh
+
+/// One property of a database row, as the list under its title shows it.
+pub struct Prop {
+    /// "status", or the column's key.
+    key: str
+    name: str
+    kind: str
+    /// The column's place in the row's cells.
+    at: u64 = 0
+    value: str = ""
+    /// The chosen options and their colours.
+    chips: Vec<(str, str)> = []
+    /// What can be chosen, and the colours.
+    choices: Vec<(str, str)> = []
+}
+
+/// What is open over the page.
+@derive(Copy, Eq, Show)
+pub enum HeadPopup { Closed, More, Cover, Icons, Move, Value { at: u64 }, NewProp }
+
+/// The two texts of the head that are written in place.
+@derive(Copy, Eq, Show)
+pub enum Part { Title, Intro }
+
+pub struct Head {
+    /// The pages from the top down to the open one: id, icon, title.
+    crumbs: Vec<(u64, str, str)> = []
+    page: u64 = 0
+    title: str = ""
+    intro: str = ""
+    icon: str = ""
+    cover: str = ""
+    favorite: bool = false
+    /// The page is a database itself, or a row of one.
+    database: bool = false
+    row: bool = false
+    edited: u64 = 0
+    props: Vec<Prop> = []
+    /// The text that has the cursor, and its draft.
+    focus: Option<Part> = .None
+    draft: Vec<Draft> = []
+    ops: Vec<HeadOp> = []
+    held: bool = false
+    /// Where the cursor wants to be when it goes up and down.
+    wish_x: Option<f32> = .None
+    /// The title and the intro as laid out, and what for.
+    title_lines: Vec<rich.Placed> = []
+    intro_lines: Vec<rich.Placed> = []
+    laid_title: str = ""
+    laid_intro: str = ""
+    laid_width: f32 = 0.0
+    /// The line lit in the list of places to move to.
+    lit: u64 = 0
+    /// The cursor and the chosen text, from the corner of the focused text.
+    caret: Option<ui.Rect> = .None
+    glow: Vec<ui.Rect> = []
+    popup: HeadPopup = .Closed
+    search: str = ""
+    recent: Vec<str> = []
+    /// A short notice, and when it goes: the window loop sets the time.
+    toast: str = ""
+    toast_until: u64 = 0
+    /// A notice that stays while something is wrong.
+    warning: str = ""
+    errand: Option<FileErrand> = .None
+    /// A backup that waits for a yes before it replaces the workspace.
+    pending: Option<core.Book> = .None
+}
+
+@derive(Eq)
+pub enum HeadMsg {
+    Press { part: Part, x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Release
+    /// A key or letters for the focused title or intro.
+    Do { op: Op }
+    /// Puts the cursor at the end of the title or intro.
+    Focus { part: Part }
+    Open { popup: HeadPopup }
+    Close
+    Icon { glyph: str }
+    Search { text: str }
+    /// An icon nobody chose; the picker stays open for another try.
+    Random
+    Cover { name: str }
+    Favorite
+    Duplicate
+    MoveTo { parent: u64 }
+    CopyLink
+    Wide
+    Trash
+    NewPage
+    AddSubpage
+    AddDatabase
+    AddProperty { kind: str }
+    /// Makes an option of what is in the search field and chooses it.
+    Create { at: u64 }
+    Undo
+    Redo
+    /// Turns a checkbox property over.
+    Tick { at: u64 }
+    /// Chooses an option of a status, select or multi-select property; an empty name clears it.
+    Choose { at: u64, name: str }
+    /// A property's text field changed.
+    Typed { at: u64, text: str }
+    Visit { url: str }
+    ExportPage
+    ExportWorkspace
+    Import
+    Replace
+}
+
+/// Shows a short notice at the bottom of the window.
+pub fn State.say(mut s: State, text: str) {
+    s.head.toast = text.clone()
+    s.head.toast_until = 0
+}
+
+/// Puts the cursor in the title, as after making a page.
+pub fn State.focus_title(mut s: State) { s.head_focus(.Title) }
+
+priv fn State.row_props(s: State, id: u64, db: u64) -> Vec<Prop> {
+    let info = s.book.info(id) ?? return []
+    let out: Vec<Prop> = []
+    let stages = s.book.stages(db)
+    let stage = if info.stage.is_empty() { stages.get_cloned(0) ?? "" } else { info.stage.clone() }
+    for c in s.book.columns(db) {
+        let value = match c.kind {
+            "created" => day_name(s.book.created_at(id))
+            "edited" => day_name(s.book.edited_at(id))
+            _ => s.book.cell(id, c.at)
+        }
+        let picks = c.kind == "select" || c.kind == "multi"
+        let chips = if picks { [(v.clone(), s.book.tint_name(db, c.key, v)) for v in value.split("\n") if !v.is_empty()] } else { [] }
+        let choices = if picks { [(v.clone(), s.book.tint_name(db, c.key, v)) for v in c.choices] } else { [] }
+        out.push(Prop { key: c.key.clone(), name: c.name.clone(), kind: c.kind.clone(), at: c.at, value, chips, choices })
+    }
+    if !stages.is_empty() {
+        let chips: Vec<(str, str)> = [(stage.clone(), s.book.tint_name(db, "status", stage))]
+        let choices = [(v.clone(), s.book.tint_name(db, "status", v)) for v in stages]
+        out.push(Prop { key: "status", name: "Status", kind: "status", value: stage, chips, choices })
+    }
+    // The order of the database's view; what it does not name keeps its place at the end.
+    let order = s.book.shape(db).order
+    let sorted: Vec<Prop> = []
+    for key in order {
+        for p in out { if p.key == key { sorted.push(p.duplicate()) } }
+    }
+    for p in out { if !order.contains(p.key) { sorted.push(p.duplicate()) } }
+    sorted
+}
+
+priv fn Prop.duplicate(p: Prop) -> Prop {
+    Prop {
+        key: p.key.clone(), name: p.name.clone(), kind: p.kind.clone(), at: p.at, value: p.value.clone()
+        chips: [(a.clone(), b.clone()) for (a, b) in p.chips], choices: [(a.clone(), b.clone()) for (a, b) in p.choices]
+    }
+}
+
+pub fn State.refresh_head(mut s: State) {
+    let id = s.book.current
+    let crumbs: Vec<(u64, str, str)> = []
+    let at = id
+    for _ in 0..16 {
+        if !s.book.has(at) { break }
+        let title = s.book.title(at)
+        crumbs.push((at, s.book.icon(at), if title.is_empty() { "Untitled" } else { title }))
+        at = s.book.parent(at)
+    }
+    crumbs.reverse()
+    s.head.crumbs = move crumbs
+    if s.head.page != id {
+        s.head.page = id
+        s.blur_head()
+        s.head.popup = .Closed
+    }
+    let info = s.book.info(id) ?? core.Info { id }
+    s.head.title = info.title.clone()
+    s.head.intro = info.intro.clone()
+    // A plain page has the name of a drawn icon there.
+    s.head.icon = if info.icon.is_empty() || std.text.is_ascii_alnum(info.icon.byte(0)) { "" } else { info.icon.clone() }
+    // The sample's first cover had another name; notebooks made with it keep their picture.
+    s.head.cover = if info.cover == "fuji" { "hunza" } else { info.cover.clone() }
+    s.head.favorite = info.favorite
+    s.head.database = !info.table.is_empty()
+    s.head.row = s.book.info(info.parent) is .Some(p) && !p.table.is_empty()
+    s.head.edited = s.book.edited_at(id)
+    s.head.props = if s.head.row { s.row_props(id, info.parent) } else { [] }
+    // The book may have changed under the cursor, as when a title is edited in the table too.
+    if s.head.focus is .Some(part) && s.head.draft.len() == 1 {
+        let text = s.head_text(part)
+        if s.head.draft[0].text() != text { s.head.draft[0].sync(text) }
+    }
+}
+
+/// The file the cover "hunza" shows.
+fn State.cover_path(s: State) -> str { "${s.assets}/hunza.webp" }
+
+/// The app's mark in the sidebar, drawn from `icon.svg`.
+fn State.mark_path(s: State) -> str { "${s.assets}/mark.png" }
+
+/// The pictures the head and the sidebar show.
+pub fn State.head_pictures(s: State) -> Vec<str> {
+    let paths: Vec<str> = [s.mark_path()]
+    if s.screen == .Page && s.head.cover == "hunza" { paths.push(s.cover_path()) }
+    paths
+}
+
+/// Runs a change on the open page and brings everything up to date.
+priv fn State.change_page(mut s: State, op: str, value: str, num: u64) -> bool {
+    s.flush_draft()
+    if !s.book.apply(op, s.book.current, core.Change { value: value.clone(), num, now: s.wall_ms }) { return false }
+    s.touch()
+    true
+}
+
+priv fn State.head_new_page(mut s: State, parent: u64) {
+    s.flush_draft()
+    let id = s.book.next_id()
+    if !s.book.apply("create", parent, core.Change { now: s.wall_ms }) { return }
+    s.touch()
+    s.go(id)
+    s.focus_title()
+}
+
+priv fn State.trash_page(mut s: State) {
+    let parent = s.book.parent(s.book.current)
+    if !s.change_page("trash", "", 0) { return }
+    if s.book.has(parent) { s.go(parent) }
+    s.say("Moved to Trash")
+}
+
+priv fn State.head_choose(mut s: State, at: u64, name: str) {
+    let p = s.head.props.get_view(at) ?? return
+    let (kind, value, column) = (p.kind.clone(), p.value.clone(), p.at)
+    if kind == "status" {
+        let _ = s.change_page("stage", name, 0)
+        return
+    }
+    let next = if kind == "multi" && !name.is_empty() {
+        let kept = [v.clone() for v in value.split("\n") if !v.is_empty() && v != name]
+        if !value.split("\n").contains(name) { kept.push(name.clone()) }
+        std.text.join(kept, "\n")
+    } else { name.clone() }
+    let _ = s.change_page("cell", next, column)
+}
+
+pub fn State.on_head(mut s: State, move msg: HeadMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Press { part, x, y, clicks, extend } => {
+            // The text below gives up the cursor.
+            s.stop_writing()
+            let had = s.head.focus == .Some(part)
+            s.head_focus(part)
+            s.head.held = true
+            s.head.ops.push(.Press { x, y, clicks, extend: extend && had })
+            cmds.focus(s.note_field())
+        }
+        .Drag { x, y } => s.head.ops.push(.Drag { x, y })
+        .Release => { s.head.held = false }
+        .Do { op } => s.head.ops.push(.Key { op: op.clone() })
+        .Focus { part } => {
+            s.stop_writing()
+            s.head_focus(part)
+            cmds.focus(s.note_field())
+        }
+        .Open { popup } => {
+            s.blur_head()
+            s.flush_draft()
+            s.head.search = ""
+            s.head.popup = popup
+            match popup {
+                .Icons => cmds.focus(icon_search_id())
+                .Move => cmds.focus(kit.filter_id(ui.key("root"), "move"))
+                .Value { at } => {
+                    if s.head.props.get_view(at) is .Some(p) {
+                        cmds.focus(if typed_kind(p.kind) { value_field_id() } else { kit.filter_id(ui.key("root"), "value") })
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Close => {
+            s.head.popup = .Closed
+            s.head.pending = .None
+        }
+        .Icon { glyph } => {
+            if !glyph.is_empty() {
+                s.head.recent.retain() { e => e != glyph }
+                s.head.recent.push(glyph.clone())
+                if s.head.recent.len() > 18 {
+                    let kept = [s.head.recent[i].clone() for i in 1..s.head.recent.len()]
+                    s.head.recent = kept
+                }
+            }
+            let _ = s.change_page("icon", glyph, 0)
+            s.head.popup = .Closed
+        }
+        .Search { text } => { s.head.search = text }
+        .Random => {
+            let all: Vec<str> = []
+            for (_, group) in emoji_groups() { for g in emoji_matches(group, "") { all.push(g.clone()) } }
+            // The clock's milliseconds, spread over the whole list.
+            let pick = (s.wall_ms % 1_000_003 * 7919 + s.changes) % all.len()
+            let next = all[if all[pick] == s.head.icon { (pick + 1) % all.len() } else { pick }].clone()
+            let _ = s.change_page("icon", next, 0)
+        }
+        .Cover { name } => {
+            let _ = s.change_page("cover", name, 0)
+            s.head.popup = .Closed
+        }
+        .Favorite => { let _ = s.change_page("favorite", "", 0) }
+        .Duplicate => {
+            s.head.popup = .Closed
+            let copy = s.book.next_id()
+            if s.change_page("duplicate", "", 0) { s.go(copy) }
+        }
+        .MoveTo { parent } => {
+            s.head.popup = .Closed
+            if s.change_page("move", "", parent) { s.say("Page moved") } else { s.say("This page cannot move there.") }
+        }
+        .CopyLink => {
+            s.head.popup = .Closed
+            let title = if s.head.title.is_empty() { "Untitled" } else { s.head.title.clone() }
+            s.errands.clip = .Some("[$title](#${s.book.current})")
+            s.say("Link copied")
+        }
+        .Wide => {
+            s.head.popup = .Closed
+            s.book.wide = !s.book.wide
+            s.touch()
+        }
+        .Trash => {
+            s.head.popup = .Closed
+            s.trash_page()
+        }
+        .NewPage => {
+            s.head_new_page(0)
+            cmds.focus(s.note_field())
+        }
+        .AddSubpage => {
+            s.head.popup = .Closed
+            s.head_new_page(s.book.current)
+            cmds.focus(s.note_field())
+        }
+        .AddDatabase => {
+            s.head.popup = .Closed
+            let _ = s.change_page("database", "Database", 0)
+        }
+        .AddProperty { kind } => {
+            s.head.popup = .Closed
+            s.flush_draft()
+            let db = s.book.parent(s.book.current)
+            let _ = s.book.add_property(db, core.kind_label(kind), kind, "", false, s.wall_ms)
+            s.touch()
+        }
+        .Create { at } => {
+            let name = s.head.search.trim().clone()
+            let p = s.head.props.get_view(at) ?? return
+            if name.is_empty() { return }
+            let (status, column, multi) = (p.kind == "status", p.at, p.kind == "multi")
+            let db = s.book.parent(s.book.current)
+            if s.book.option(db, "choice", status, if status { 0 } else { column }, "", name) { s.touch() }
+            if !multi { s.head.popup = .Closed }
+            s.head.search = ""
+            // The one that was already chosen stays chosen.
+            if !(s.head.props.get_view(at) is .Some(q) && multi && q.value.split("\n").contains(name)) { s.head_choose(at, name) }
+        }
+        .Undo => {
+            s.head.popup = .Closed
+            s.ops.push(.Undo)
+        }
+        .Redo => {
+            s.head.popup = .Closed
+            s.ops.push(.Redo)
+        }
+        .Tick { at } => {
+            let p = s.head.props.get_view(at) ?? return
+            let (on, column) = (ticked(p.value), p.at)
+            let _ = s.change_page("cell", if on { "" } else { "true" }, column)
+        }
+        .Choose { at, name } => {
+            if !(s.head.props.get_view(at) is .Some(p) && p.kind == "multi" && !name.is_empty()) { s.head.popup = .Closed }
+            s.head_choose(at, name)
+        }
+        .Typed { at, text } => {
+            let column = if s.head.props.get_view(at) is .Some(p) { p.at } else { return }
+            let _ = s.change_page("cell", text, column)
+        }
+        .Visit { url } => { s.errands.url = url }
+        .ExportPage => {
+            s.head.popup = .Closed
+            s.head.errand = .Some(.ExportPage)
+        }
+        .ExportWorkspace => {
+            s.head.popup = .Closed
+            s.head.errand = .Some(.ExportWorkspace)
+        }
+        .Import => {
+            s.head.popup = .Closed
+            s.head.errand = .Some(.Import)
+        }
+        .Replace => { if s.head.pending is .Some(_) { s.head.errand = .Some(.Replace) } }
+    }
+}
+
+/// Whether a checkbox's value says it is ticked.
+fn ticked(value: str) -> bool { value == "true" || value == "yes" }
+
+/// Whether a property of this kind is written in a text field.
+fn typed_kind(kind: str) -> bool {
+    kind == "text" || kind == "number" || kind == "date" || kind == "url" || kind == "email" || kind == "phone"
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// A day as `31 Dec 2026`; empty for 0.
+pub fn day_name(ms: u64) -> str {
+    if ms == 0 { return "" }
+    let parts = day_of(ms).split("-")
+    let month = try { std.num.parse_u64(parts[1].clone())? } catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+    let day = try { std.num.parse_u64(parts[2].clone())? } catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+    "$day ${MONTHS[(month + 11) % 12]} ${parts[0]}"
+}

@@ -1,0 +1,221 @@
+/// Typing letters, and bold, italic and the like.
+namespace surkh
+
+/// The styles that typing can go on with, or be given.
+priv const CHOSEN: u32 = note.BOLD | note.ITALIC | note.STRIKE | note.MARK | note.UNDER | note.CODE | note.LINK
+/// Those whose signs may not touch a space from inside.
+priv const TIGHT: u32 = note.BOLD | note.ITALIC | note.STRIKE | note.MARK
+
+/// The styles a letter typed at `at` gets without doing anything: those of the letter before, unless the cursor has
+/// left its signs.
+fn style_at(line: note.Line, at: u64) -> u32 {
+    let i = index_in(line, at)
+    let n = line.glyphs.len()
+    if i > 0 && line.glyphs[i - 1].to == at { return line.glyphs[i - 1].bits }
+    if i == n { return 0 }
+    if line.glyphs[i].from == at { return line.glyphs[i].bits }
+    if i == 0 { 0 } else { line.glyphs[i - 1].bits & line.glyphs[i].bits }
+}
+
+/// What ⌘B and its like stand for.
+priv fn bit_of(sign: str) -> u32 {
+    match sign {
+        "**" => note.BOLD
+        "*" => note.ITALIC
+        "`" => note.CODE
+        "~~" => note.STRIKE
+        "==" => note.MARK
+        "<u>" => note.UNDER
+        _ => 0
+    }
+}
+
+/// The letters of `text` with the styles `bits`. A letter next to them with the same style lends them its signs.
+fn letters_of(text: str, bits: u32, around: note.Line, i: u64) -> Vec<note.Glyph> {
+    let like: Option<note.Glyph> = .None
+    if i > 0 && around.glyphs[i - 1].bits & bits != 0 { like = .Some(around.glyphs[i - 1].clone()) }
+    else if i < around.glyphs.len() && around.glyphs[i].bits & bits != 0 { like = .Some(around.glyphs[i].clone()) }
+    let link: u64 = 0
+    if bits & note.LINK != 0 && like is .Some(g) { link = g.link }
+    let out: Vec<note.Glyph> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let n = std.num.max(d.len, 1)
+        let one = text[at..at + n].clone()
+        let g = note.Glyph { raw: one.clone(), shown: one, bits: if link == 0 { bits & (note.LINK ^ 255u32) } else { bits }, link }
+        if like is .Some(l) {
+            g.under_bold = l.under_bold
+            g.under_italic = l.under_italic
+            if l.bits & bits & note.CODE != 0 { g.ticks = l.ticks }
+        }
+        out.push(move g)
+        at += n
+    }
+    out
+}
+
+/// Writes changed letters over the words of block `bi`. Returns where the bytes of each letter went in the file.
+fn Draft.rewrite(mut d: Draft, bi: u64, line: note.Line) -> Vec<(u64, u64)> {
+    let (from, to) = d.content(bi)
+    let (out, at) = note.serialize(line.clone())
+    d.splice(from, to, out)
+    [(from + a.0, from + a.1) for a in at]
+}
+
+/// The place in front of letter `i`, from where `rewrite` put the letters.
+priv fn after_letter(at: Vec<(u64, u64)>, i: u64, empty: u64) -> u64 {
+    if at.is_empty() { empty } else if i == 0 { at[0].0 } else { at[std.num.min(i, at.len()) - 1].1 }
+}
+
+pub fn Draft.type_text(mut d: Draft, given: str) {
+    let text = if given.contains("\n") || given.contains("\r") { given.replace("\r", "").replace("\n", " ") } else { given.clone() }
+    if text.is_empty() { return }
+    if text == " " && d.ate_fence_key() { return }
+    let src = d.doc.text()
+    // A new word is a new step.
+    let at = d.low()
+    let new_word = text != " " && at > 0 && at <= src.len() && (src.byte(at - 1) == ' ' || src.byte(at - 1) == '\n')
+    d.begin(if d.has_selection() || text.len() > 4 { .Nothing } else { .Typing })
+    if new_word { d.group += 1 }
+    if d.has_selection() {
+        let pending = d.pending
+        d.remove(d.low(), d.high())
+        d.pending = pending
+    }
+    d.insert(text)
+    d.land()
+}
+
+priv fn Draft.insert(mut d: Draft, text: str) {
+    let at = d.sel.caret
+    let bi = d.note.block_of(at)
+    let b = d.note.blocks.get_cloned(bi) ?? return
+    if b.kind is .Rule | .Embed {
+        let end = d.line_break()
+        d.put(b.end, b.end, "$end$text")
+        return
+    }
+    if b.kind is .Table { .. } {
+        d.cell_insert(bi, text)
+        return
+    }
+    let written = is_text(b.kind)
+    if b.kind is .Code {
+        let start = b.start
+        d.widen_fence(bi, text)
+        // Code without a line yet gets one, or the letters would join its fence.
+        if d.sel.caret == note.line_around(d.doc.text(), start).1 { d.put(d.sel.caret, d.sel.caret, "${d.line_break()}${d.quote_signs(bi)}") }
+    }
+    if !written {
+        d.put(d.sel.caret, d.sel.caret, text)
+        return
+    }
+    // A callout's title needs a space after its type.
+    if b.kind is .Title && at > 0 && at == d.content(bi).0 && d.doc.text().byte(at - 1) != ' ' {
+        d.put(at, at, " $text")
+        return
+    }
+    let line = d.letters(bi)
+    let natural = style_at(line, at)
+    let want = d.pending ?? natural
+    let blank = text.trim_view().is_empty()
+    let i = index_in(line, at)
+    // A space at the edge of bold text goes outside its signs, or they would stop being signs.
+    let edge = blank && natural & TIGHT != 0 && (i == 0 || i == line.glyphs.len() || line.glyphs[i - 1].bits & line.glyphs[i].bits & TIGHT != natural & TIGHT)
+    if want & CHOSEN == natural & CHOSEN && !edge {
+        d.put(at, at, text)
+        d.pending = .None
+    } else {
+        let more = letters_of(text, want, line, i)
+        let n = more.len()
+        let joined = note.Line { glyphs: [], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+        for k in 0..i { joined.glyphs.push(line.glyphs[k].clone()) }
+        for g in more { joined.glyphs.push(g.clone()) }
+        for k in i..line.glyphs.len() { joined.glyphs.push(line.glyphs[k].clone()) }
+        let at = d.rewrite(bi, joined)
+        let to = after_letter(at, i + n, d.content(bi).0)
+        d.place(to, to)
+        // Spaces do not carry a style, so the choice waits for the next letter.
+        d.pending = if blank && want & TIGHT != 0 { .Some(want) } else { .None }
+    }
+    d.shortcuts(text)
+}
+
+/// Cmd+B, Cmd+I and the like. With a selection the style goes on, or off when all of it has it already. Without one it
+/// is chosen for what is typed next.
+pub fn Draft.wrap(mut d: Draft, sign: str) {
+    let bit = bit_of(sign)
+    if bit == 0 { return }
+    if !d.has_selection() {
+        let at = d.sel.caret
+        let bi = d.note.block_of(at)
+        let b = d.note.blocks.get_view(bi) ?? return
+        if is_source(b.kind) { return }
+        let cells = d.cells(bi)
+        let natural = if b.kind is .Table { .. } { style_at(d.cell_letters(cells[cell_index(cells, at)]), at) } else { style_at(d.letters(bi), at) }
+        let want = (d.pending ?? natural) ^ bit
+        d.pending = if want == natural { .None } else { .Some(want) }
+        d.doing = .Nothing
+        return
+    }
+    let (low, high) = (d.low(), d.high())
+    let backward = d.sel.caret < d.sel.anchor
+    let (first, last) = (d.note.block_of(low), d.note.block_of(high))
+    if first == last && d.note.blocks[first].kind is .Table { .. } {
+        d.wrap_cell(first, bit, low, high)
+        return
+    }
+    // The chosen letters of each block of words. Spaces neither count nor matter.
+    let spans: Vec<(u64, u64, u64)> = []
+    let all = true
+    for bi in first..=last {
+        let b = d.note.blocks.get_view(bi) ?? break
+        if !is_text(b.kind) { continue }
+        let line = d.letters(bi)
+        let x = if bi == first { index_in(line, low) } else { 0 }
+        let y = if bi == last { index_in(line, high) } else { line.glyphs.len() }
+        while x < y && line.glyphs[x].shown == " " { x += 1 }
+        while y > x && line.glyphs[y - 1].shown == " " { y -= 1 }
+        if x == y { continue }
+        for k in x..y { if line.glyphs[k].shown != " " && line.glyphs[k].bits & bit == 0 { all = false } }
+        spans.push((bi, x, y))
+    }
+    if spans.is_empty() { return }
+    d.begin(.Nothing)
+    let (anchor, caret) = (0u64, 0u64)
+    // From the last block up, so that the places in the ones above stay.
+    for k in 0..spans.len() {
+        let (bi, x, y) = spans[spans.len() - 1 - k]
+        let line = d.letters(bi)
+        for i in x..y {
+            if all { line.glyphs[i].bits = line.glyphs[i].bits & (bit ^ 255u32) }
+            else {
+                line.glyphs[i].bits = line.glyphs[i].bits | bit
+                if bit == note.CODE { line.glyphs[i].bits = line.glyphs[i].bits & (note.MATH ^ 255u32) }
+            }
+        }
+        let before = d.doc.len()
+        let at = d.rewrite(bi, line)
+        let grown = d.doc.len() + 0
+        if k > 0 { caret = caret + grown - before }
+        if k == 0 { caret = if at.is_empty() { d.content(bi).0 } else { at[y - 1].1 } }
+        if k == spans.len() - 1 { anchor = if at.is_empty() { d.content(bi).0 } else { at[x].0 } }
+    }
+    if backward { d.place(caret, anchor) } else { d.place(anchor, caret) }
+}
+
+/// Bold and the like on chosen words of one table cell.
+priv fn Draft.wrap_cell(mut d: Draft, bi: u64, bit: u32, low: u64, high: u64) {
+    let cells = d.cells(bi)
+    let c = cells[cell_index(cells, low)]
+    let line = d.cell_letters(c)
+    let (x, y) = (index_in(line, low), index_in(line, high))
+    if x >= y { return }
+    let all = true
+    for k in x..y { if line.glyphs[k].shown != " " && line.glyphs[k].bits & bit == 0 { all = false } }
+    for k in x..y { line.glyphs[k].bits = if all { line.glyphs[k].bits & (bit ^ 255u32) } else { line.glyphs[k].bits | bit } }
+    d.begin(.Nothing)
+    let spots = d.cell_write(c, c.to, line)
+    if !spots.is_empty() { d.place(spots[x].0, spots[y - 1].1) }
+}

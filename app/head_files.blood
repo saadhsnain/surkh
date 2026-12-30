@@ -1,0 +1,115 @@
+/// Files in and out, through the system's panels. The window loop runs these errands.
+namespace surkh
+
+@derive(Copy, Eq, Show)
+pub enum FileErrand { ExportPage, ExportWorkspace, Import, Replace }
+
+/// A page's title as a file's name.
+pub fn file_name(title: str) -> str {
+    let name = title.trim().replace("/", "-").replace(":", "-")
+    if name.is_empty() { "Untitled" } else { name }
+}
+
+const NO_PANEL: str = "Could not open the file panel."
+
+priv fn save_as(name: str, extension: str) -> Option<str> needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let options = ui.desktop.SaveFileOptions { default_name: .Some(name.clone()), allowed_extensions: [extension.clone()] }
+    ui.desktop.save_file(options)?
+}
+
+priv fn put_file(to: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(to, std.bytes.of_str(text).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Writes the page or the workspace where the save panel says. `data` is the notebook's own file, which stays.
+priv fn State.export(mut s: State, whole: bool, data: str) needs { ui.desktop.Host, std.sys.Fs } {
+    s.flush_draft()
+    if !whole && s.screen != .Page {
+        s.say("Open a page to export it.")
+        return
+    }
+    let id = s.book.current
+    let name = if whole { "Surkh.json" } else { "${file_name(s.book.title(id))}.md" }
+    let to = try { save_as(name, if whole { "json" } else { "md" })? } catch {
+        ui.desktop.Error.Unsupported => { s.say(NO_PANEL); return }
+        ui.desktop.Error.InvalidUrl { .. } => { s.say(NO_PANEL); return }
+        ui.desktop.Error.InvalidInput { .. } => { s.say(NO_PANEL); return }
+        ui.desktop.Error.Failed { .. } => { s.say(NO_PANEL); return }
+    }
+    let path = to ?? return
+    let text = if whole { s.book.dump() } else { s.book.markdown(id) }
+    if path != data && put_file(path, text) {
+        s.say(if whole { "Workspace exported" } else { "Page exported" })
+    } else { s.say("Could not write that file.") }
+}
+
+priv fn State.import(mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
+    let options = ui.desktop.OpenFileOptions { allowed_extensions: ["json", "md", "markdown", "txt"] }
+    let picked = try { ui.desktop.open_files(options)? } catch {
+        ui.desktop.Error.Unsupported => { s.say(NO_PANEL); return }
+        ui.desktop.Error.InvalidUrl { .. } => { s.say(NO_PANEL); return }
+        ui.desktop.Error.InvalidInput { .. } => { s.say(NO_PANEL); return }
+        ui.desktop.Error.Failed { .. } => { s.say(NO_PANEL); return }
+    }
+    let paths = picked ?? return
+    let path = paths.get_cloned(0) ?? return
+    let failed = "Could not read that file. Choose Markdown or a Surkh backup."
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { s.say(failed); return }
+        std.Malformed { .. } => { s.say(failed); return }
+    }
+    if std.text.lower(path).ends_with(".json") {
+        if parse_book(text) is .Some(b) {
+            s.head.popup = .Closed
+            s.head.pending = .Some(b.clone())
+        } else { s.say(failed) }
+        return
+    }
+    let file = std.path.file_name(path) ?? "Untitled"
+    let dot = file.len()
+    for i in 1..file.len() { if file.byte(i) == '.' { dot = i } }
+    let title = file[0..dot].clone()
+    s.flush_draft()
+    let id = s.book.next_id()
+    if !s.book.apply("create", 0, core.Change { value: title.clone(), now: s.wall_ms }) { return }
+    s.book.set_body(id, text.replace("\r\n", "\n").replace("\r", "\n"))
+    s.touch()
+    s.go(id)
+    s.say("Imported $title")
+}
+
+/// Swaps in the backup that was chosen. The workspace as it is goes to a file beside the data file first.
+priv fn State.replace_workspace(mut s: State, data: str) needs { std.sys.Fs } {
+    let .Some(book) = s.head.pending.take() else { return }
+    s.flush_draft()
+    if !data.is_empty() && !put_file("$data.replaced-${s.wall_ms}.backup", s.book.dump()) {
+        s.say("Could not keep a copy of this workspace, so nothing was replaced.")
+        return
+    }
+    s.stop_writing()
+    s.drafts = []
+    s.history = History {}
+    s.book = book.clone()
+    s.screen = .Home
+    s.pane = Pane { reader: Reader.empty() }
+    let here = s.book.current
+    s.book.current = 0
+    s.touch()
+    if s.book.has(here) { s.go(here) }
+    s.history = History {}
+    s.say("Workspace imported")
+}
+
+/// Does the errand that was asked for, if any.
+pub fn State.run_file_errand(mut s: State, data: str) needs { ui.desktop.Host, std.sys.Fs } {
+    let errand = s.head.errand.take() ?? return
+    match errand {
+        .ExportPage => s.export(false, data)
+        .ExportWorkspace => s.export(true, data)
+        .Import => s.import()
+        .Replace => s.replace_workspace(data)
+    }
+}

@@ -1,0 +1,110 @@
+/// The board: a column of cards for each group. A card dragged to another column takes its value.
+namespace surkh
+
+priv fn draw_card_body(s: State, r: u64, x: f32, y: f32, w: f32, h: f32, over: bool, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let sheet_row = s.grid.sheet.rows.get_view(r) ?? return
+    grid_boxed(grid_at(x, y, w, h), rgb(if over { c.panel } else { c.surface }), rgb(c.line), 8.0, mut v)
+    let title = s.grid.sheet.props.find_index({ p => p.kind == "title" }) ?? return
+    let name = if sheet_row.values[title].is_empty() { "Untitled" } else { sheet_row.values[title].clone() }
+    let left: f32 = if s.grid.sheet.plain { 12.0 } else { 35.0 }
+    kit.label(mut v, name, x + left, y + CARD_PAD, w - left - 10.0, 20.0, 14.0, rgb(c.ink), slot(.Bold), .Left)
+    if !s.grid.sheet.plain { kit.label(mut v, page_glyph(sheet_row.icon), x + 11.0, y + CARD_PAD, 20.0, 20.0, 14.0, rgb(c.ink), slot(.Body), .Center) }
+    let at = y + CARD_PAD + 23.0
+    for k in 0..s.grid.sheet.props.len() {
+        let line = grid_card_line(s.grid.sheet, r, k)
+        if line == 0.0 { continue }
+        let p = s.grid.sheet.props[k]
+        at += 4.0
+        if p.kind == "checkbox" {
+            kit.label(mut v, p.name, x + 31.0, at, w - 40.0, 18.0, 13.0, rgb(c.muted), slot(.Body), .Left)
+        } else if core.has_options(p.kind) {
+            let px = x + 12.0
+            for part in sheet_row.values[k].split("\n") {
+                let pw = s.text_px(part, 12.5, .Body).ceil() + 31.0
+                if px + pw > x + w - 8.0 { break }
+                let _ = kit.pill(mut v, px, at + 1.0, part, grid_color(p, part), kit_look(s.look))
+                px += pw + 4.0
+            }
+        } else {
+            kit.label(mut v, sheet_row.shown[k], x + 12.0, at, w - 22.0, 18.0, 13.0, rgb(c.muted), slot(.Body), .Left)
+        }
+        at += line
+    }
+}
+
+priv fn draw_card_ticks(s: State, r: u64, x: f32, y: f32, mut v: ui.View<Msg>) {
+    let at = y + CARD_PAD + 23.0
+    for k in 0..s.grid.sheet.props.len() {
+        let line = grid_card_line(s.grid.sheet, r, k)
+        if line == 0.0 { continue }
+        at += 4.0
+        if s.grid.sheet.props[k].kind == "checkbox" { kit.icon(mut v, .Check, x + 13.0, at + 2.0, 14.0, rgb(s.look.color.muted), kit.STROKE) }
+        at += line
+    }
+}
+
+fn draw_board(s: State, width: f32, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let col = s.board_column()
+    let step = col + BOARD_GAP
+    let scroll = s.sideways()
+    let top = head_height(s) + s.grid_places().area + BOARD_TOP
+    let from = ui.engine.points(s.pane.reader.list.offset()) - top - 200.0
+    let to = from + s.view_height() + 400.0
+    let dragged: Option<(u64, u64)> = match s.grid.press { .Some(p) => if p.moved { match p.zone { .Card { group, row } => .Some((group, row)), _ => .None } } else { .None }, .None => .None }
+    let target: Option<u64> = if dragged is .Some(_) && s.grid.press is .Some(p) { s.group_at(p.to_x) } else { .None }
+    let groups = s.grid.geo.cards.len()
+    let h = BOARD_TOP + s.grid.geo.board_h + BAR_H
+    grid_put(mut v, "board", grid_at(0.0, 0.0, width, h), ui.Style { clip_children: true }) { mut v =>
+        for g in 0..groups {
+            let x = g.to_f32() * step - scroll
+            if x + col < 0.0 || x > width { continue }
+            let group = s.grid.sheet.groups.get_view(g) ?? continue
+            if target == .Some(g) { grid_fill(grid_at(x - 6.0, BOARD_TOP - 6.0, col + 12.0, s.grid.geo.board_h + 6.0), grid_shade(s.look), 10.0, mut v) }
+            let used = if group.color.is_empty() {
+                let w = std.num.min(s.text_px(group.label, 13.0, .Bold).ceil() + 2.0, col - 40.0)
+                kit.label(mut v, group.label, x + 2.0, BOARD_TOP, w, 21.0, 13.0, rgb(c.ink), slot(.Bold), .Left)
+                w + 4.0
+            } else { kit.pill(mut v, x, BOARD_TOP, group.label, group.color, kit_look(s.look)) }
+            kit.label(mut v, "${group.rows.len()}", x + used + 8.0, BOARD_TOP, 40.0, 21.0, 12.5, rgb(c.muted), slot(.Body), .Left)
+            let end = BOARD_HEAD
+            for card in s.grid.geo.cards[g] {
+                end = card.y + card.h
+                if card.y > to || card.y + card.h < from { continue }
+                if dragged == .Some((g, card.row)) {
+                    grid_boxed(grid_at(x, BOARD_TOP + card.y, col, card.h), ui.Color.clear(), rgb(c.line), 8.0, mut v)
+                } else {
+                    draw_card_body(s, card.row, x, BOARD_TOP + card.y, col, card.h, s.grid.hover == (.Card { group: g, row: card.row }) && dragged is .None, mut v)
+                }
+            }
+            let y = BOARD_TOP + end + 8.0
+            if s.grid.hover == (.CardNew { group: g }) { grid_fill(grid_at(x, y, col, 34.0), grid_shade(s.look), 6.0, mut v) }
+            kit.label(mut v, "New row", x + 33.0, y, col - 40.0, 34.0, 14.0, rgb(c.muted), slot(.Body), .Left)
+        }
+        for g in 0..groups {
+            let x = g.to_f32() * step - scroll
+            if x + col < 0.0 || x > width { continue }
+            let end = BOARD_HEAD
+            for card in s.grid.geo.cards[g] {
+                end = card.y + card.h
+                if card.y > to || card.y + card.h < from || dragged == .Some((g, card.row)) { continue }
+                draw_card_ticks(s, card.row, x, BOARD_TOP + card.y, mut v)
+            }
+            kit.icon(mut v, .Plus, x + 9.0, BOARD_TOP + end + 16.0, 18.0, rgb(c.muted), kit.STROKE)
+        }
+        if s.most_scroll() > 0.0 { draw_bar_thumb(s, width, BOARD_TOP + s.grid.geo.board_h + 1.0, mut v) }
+    }
+    // The card under the pointer is above everything.
+    if dragged is .Some((g, r)) && s.grid.press is .Some(p) {
+        for card in s.grid.geo.cards[g] {
+            if card.row != r { continue }
+            let x = g.to_f32() * step - scroll + p.to_x - p.x
+            let y = BOARD_TOP + card.y + p.to_y - p.y
+            grid_put(mut v, "ghost", grid_at(x, y, col, card.h), ui.Style {}) { mut v =>
+                draw_card_body(s, r, 0.0, 0.0, col, card.h, false, mut v)
+                draw_card_ticks(s, r, 0.0, 0.0, mut v)
+            }
+        }
+    }
+}

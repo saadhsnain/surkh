@@ -1,0 +1,261 @@
+/// Code and tables are written in place too. Code is its own letters, without the fences; a table is edited cell by
+/// cell, without its bars.
+namespace surkh
+
+/// One cell as it stands in the file: its words from `from` to `to`, and the bar behind it at `limit`.
+@derive(Copy)
+pub struct Cell { from: u64, to: u64, limit: u64 }
+
+/// The cells of the table in block `bi`, row by row.
+pub fn Draft.cells(d: Draft, bi: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let b = d.note.blocks.get_view(bi) ?? return out
+    let .Table { cols } = b.kind else { return out }
+    let src = d.doc.text()
+    let start = b.start
+    let row: u64 = 0
+    while start <= b.end {
+        let (_, end) = note.line_around(src, start)
+        // The second line only says how the columns are aligned.
+        if row != 1 {
+            let line = src[start..end].clone()
+            let spans = note.cells_of(line, quote_length(line, b.quote), line.len())
+            for c in 0..cols {
+                let (x, y) = spans.get_cloned(c) ?? (line.len(), line.len())
+                let bar = y
+                while bar < line.len() && line.byte(bar) != '|' { bar += 1 }
+                out.push(Cell { from: start + x, to: start + y, limit: start + bar })
+            }
+        }
+        row += 1
+        let next = note.next_line(src, start)
+        if next <= start || next > b.end { break }
+        start = next
+    }
+    out
+}
+
+/// Which of the cells holds `at`.
+pub fn cell_index(cells: Vec<Cell>, at: u64) -> u64 {
+    let k: u64 = 0
+    for i in 0..cells.len() { if cells[i].from <= at { k = i } }
+    k
+}
+
+fn Draft.cell_letters(d: Draft, c: Cell) -> note.Line { note.glyphs(d.doc.text(), c.from, c.to) }
+
+/// The place in front of letter `i` of a cell.
+pub fn cell_spot(line: note.Line, c: Cell, i: u64) -> u64 {
+    if line.glyphs.is_empty() { return c.from }
+    if i == 0 { line.glyphs[0].from } else { line.glyphs[std.num.min(i, line.glyphs.len()) - 1].to }
+}
+
+/// The nearest place for the cursor in a table. Behind the words it may stand on the spaces in front of the bar.
+pub fn Draft.cell_settle(d: Draft, bi: u64, at: u64) -> u64 {
+    let cells = d.cells(bi)
+    if cells.is_empty() { return at }
+    let c = cells[cell_index(cells, at)]
+    if at >= c.to { return std.num.min(at, c.limit) }
+    let line = d.cell_letters(c)
+    cell_spot(line, c, index_in(line, at))
+}
+
+/// Serialized letters as a cell can hold them: a bar gets a backslash. `spots` move along.
+priv fn without_bars(s: str, mut spots: Vec<(u64, u64)>) -> str {
+    if !s.contains("|") { return s.clone() }
+    let out: str = ""
+    let added: Vec<u64> = []
+    let escapes: u64 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '|' && escapes % 2 == 0 {
+            out.push(s[from..i])
+            out.push("\\")
+            from = i
+            added.push(i)
+        }
+        escapes = if s.byte(i) == '\\' { escapes + 1 } else { 0 }
+    }
+    out.push(s[from..s.len()])
+    for k in 0..spots.len() {
+        let (a, z) = spots[k]
+        spots[k] = (a + added.filter({ p => p <= a }).len(), z + added.filter({ p => p < z }).len())
+    }
+    out
+}
+
+/// Writes letters over `c.from..upto`. Returns where the bytes of each went.
+fn Draft.cell_write(mut d: Draft, c: Cell, upto: u64, line: note.Line) -> Vec<(u64, u64)> {
+    let (written, spots) = note.serialize(line.clone())
+    let out = without_bars(written, mut spots)
+    // A cell that was empty gets room beside its bars.
+    let front: u64 = 0
+    if c.from == c.to && !out.is_empty() {
+        let src = d.doc.text()
+        if c.from > 0 && src.byte(c.from - 1) == '|' {
+            out = " $out"
+            front = 1
+        }
+        if upto < src.len() && src.byte(upto) == '|' { out.push(" ") }
+    }
+    d.splice(c.from, upto, out)
+    [(c.from + front + a.0, c.from + front + a.1) for a in spots]
+}
+
+/// Types into the cell under the cursor.
+fn Draft.cell_insert(mut d: Draft, bi: u64, text: str) {
+    let cells = d.cells(bi)
+    if cells.is_empty() || text.is_empty() { return }
+    let at = d.sel.caret
+    let c = cells[cell_index(cells, at)]
+    let line = d.cell_letters(c)
+    // Spaces typed behind the words belong to them once something follows.
+    if at > c.to {
+        for g in letters_of(d.doc.text()[c.to..at].clone(), 0, line, line.glyphs.len()) { line.glyphs.push(g.clone()) }
+    }
+    let i = index_in(line, at)
+    let want = d.pending ?? style_at(line, at)
+    let more = letters_of(text, want, line, i)
+    let n = more.len()
+    let joined = note.Line { glyphs: [], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+    for k in 0..i { joined.glyphs.push(line.glyphs[k].clone()) }
+    for g in more { joined.glyphs.push(g.clone()) }
+    for k in i..line.glyphs.len() { joined.glyphs.push(line.glyphs[k].clone()) }
+    let spots = d.cell_write(c, std.num.max(c.to, at), joined)
+    let to = if spots.is_empty() { c.from } else { spots[std.num.min(i + n, spots.len()) - 1].1 }
+    d.place(to, to)
+    d.pending = .None
+}
+
+/// Takes the letters between `low` and `high` out of the cells that hold them. The bars stay.
+fn Draft.cell_remove(mut d: Draft, bi: u64, low: u64, high: u64) {
+    let cells = d.cells(bi)
+    if cells.is_empty() { return }
+    let (first, last) = (cell_index(cells, low), cell_index(cells, high))
+    let to = low
+    // From the last cell back, so that the places of the ones in front stay.
+    for n in 0..=last - first {
+        let c = cells[last - n]
+        let line = d.cell_letters(c)
+        let x = if c.from >= low { 0 } else { index_in(line, low) }
+        let y = index_in(line, high)
+        if x >= y { continue }
+        let kept = note.Line { glyphs: [line.glyphs[k].clone() for k in 0..line.glyphs.len() if k < x || k >= y], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+        let spots = d.cell_write(c, c.to, kept)
+        if last - n == first { to = if spots.is_empty() { c.from } else if x == 0 { spots[0].0 } else { spots[std.num.min(x, spots.len()) - 1].1 } }
+    }
+    let to = d.settle(to)
+    d.place(to, to)
+}
+
+/// Backspace and Delete in a table stay inside their cell; at its start Backspace moves to the cell before.
+fn Draft.cell_erase(mut d: Draft, bi: u64, back: bool, by: Reach) {
+    let cells = d.cells(bi)
+    if cells.is_empty() { return }
+    let at = d.sel.caret
+    let k = cell_index(cells, at)
+    let c = cells[k]
+    if back && at > c.to {
+        d.put(at - 1, at, "")
+        return
+    }
+    let line = d.cell_letters(c)
+    let i = index_in(line, at)
+    let j = step_in(line, i, back, by)
+    if i != j {
+        d.cell_remove(bi, cell_spot(line, c, std.num.min(i, j)), cell_spot(line, c, std.num.max(i, j)))
+    } else if back {
+        let to = d.beside(at, true, by)
+        d.go(to, false)
+    }
+}
+
+/// Enter goes to the cell below, and from the last row out of the table.
+fn Draft.cell_enter(mut d: Draft, bi: u64) {
+    let cells = d.cells(bi)
+    let b = d.note.blocks.get_view(bi) ?? return
+    let .Table { cols } = b.kind else { return }
+    let k = cell_index(cells, d.sel.caret)
+    if k + cols < cells.len() {
+        let to = d.cell_settle(bi, cells[k + cols].to)
+        d.go(to, false)
+    } else {
+        d.put(b.end, b.end, "${d.line_break()}${d.quote_signs(bi)}")
+    }
+}
+
+/// Tab goes to the next cell, and behind the last one opens a new row.
+fn Draft.cell_tab(mut d: Draft, bi: u64, back: bool) {
+    let cells = d.cells(bi)
+    let b = d.note.blocks.get_view(bi) ?? return
+    let .Table { cols } = b.kind else { return }
+    let k = cell_index(cells, d.sel.caret)
+    if back && k == 0 { return }
+    let next = if back { k - 1 } else { k + 1 }
+    if next < cells.len() {
+        let to = d.cell_settle(bi, cells[next].to)
+        d.go(to, false)
+        return
+    }
+    let row: str = "|"
+    for _ in 0..cols { row.push("  |") }
+    let head = "${d.line_break()}${d.quote_signs(bi)}"
+    let to = b.end + head.len() + 2
+    d.begin(.Nothing)
+    d.put(b.end, b.end, "$head$row")
+    d.place(to, to)
+}
+
+/// The words of code between two places.
+pub fn Draft.code_between(d: Draft, bi: u64, low: u64, high: u64) -> str {
+    let b = d.note.blocks.get_view(bi) ?? return ""
+    let places = b.places(0)
+    b.text.plain[note.find_in_text(places, low)..note.find_in_text(places, high)].clone()
+}
+
+/// Code that holds a line like its fence needs longer fences, or that line would end it. `added` is about to be typed
+/// at the cursor.
+fn Draft.widen_fence(mut d: Draft, bi: u64, added: str) {
+    let b = d.note.blocks.get_view(bi) ?? return
+    let src = d.doc.text()
+    let (from, stop) = note.line_around(src, b.start)
+    let open = from + quote_length(src[from..stop], b.quote)
+    while open < stop && src.byte(open) == ' ' { open += 1 }
+    if open >= stop || (src.byte(open) != '`' && src.byte(open) != '~') { return }
+    let sign = src.byte(open)
+    let n: u64 = 0
+    while open + n < stop && src.byte(open + n) == sign { n += 1 }
+    let (a, z) = note.line_around(src, d.sel.caret)
+    let skip = a + quote_length(src[a..z], b.quote)
+    if d.sel.caret < skip { return }
+    let after = "${src[skip..d.sel.caret]}$added${src[d.sel.caret..z]}"
+    let need = n
+    for line in after.split("\n") {
+        let t = line.trim()
+        if t.len() < n { continue }
+        let all = true
+        for i in 0..t.len() { if t.byte(i) != sign { all = false } }
+        if all { need = std.num.max(need, t.len() + 1) }
+    }
+    if need == n { return }
+    let more: str = ""
+    for _ in n..need { more.push(src[open..open + 1]) }
+    let (last, end) = note.line_around(src, b.end)
+    let close = last + quote_length(src[last..end], b.quote)
+    while close < end && src.byte(close) == ' ' { close += 1 }
+    let caret = d.sel.caret
+    if last > from && close < end && src.byte(close) == sign { d.put(close, close, more.clone()) }
+    d.put(open, open, more.clone())
+    d.place(caret + more.len(), caret + more.len())
+}
+
+/// Adds an empty line under a note that ends with something no words can follow in.
+pub fn Draft.open_end(mut d: Draft) {
+    let n = d.note.blocks.len()
+    if n == 0 { return }
+    let b = d.note.blocks.get_view(n - 1) ?? return
+    if is_text(b.kind) && !(b.kind is .Title) { return }
+    d.begin(.Nothing)
+    d.put(b.end, b.end, d.line_break())
+    d.doing = .Nothing
+}

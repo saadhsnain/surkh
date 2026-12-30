@@ -1,0 +1,459 @@
+namespace core
+
+// The open workspace, for hosts that call the engine directly from Blood.
+@derive(std.Json)
+pub struct Book {
+    priv pages: Vec<Page> = []
+    floor: u64 = 1
+    current: u64 = 0
+    expanded: Vec<u64> = []
+    owner: str = ""
+    appearance: str = "system"
+    wide: bool = false
+}
+
+pub struct Row {
+    id: u64
+    label: str
+    depth: u64
+    expandable: bool
+    open: bool
+}
+
+pub fn Book.load(source: str) -> Option<Book> {
+    .Some(std.json.decode<Book>(source) ?? return .None)
+}
+
+pub fn Book.empty() -> Book { Book {} }
+
+pub fn Book.dump(b: Book) -> str { std.json.encode(b) }
+
+priv fn Book.find(b: Book, id: u64) -> Option<u64> {
+    for i in 0..b.pages.len() {
+        if b.pages[i].id == id && !b.pages[i].trash { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Book.title(b: Book, id: u64) -> str {
+    let i = b.find(id) ?? return ""
+    b.pages[i].title.clone()
+}
+
+pub fn Book.body(b: Book, id: u64) -> str {
+    let i = b.find(id) ?? return ""
+    b.pages[i].body.clone()
+}
+
+pub fn Book.set_title(mut b: Book, id: u64, value: str) {
+    let i = b.find(id) ?? return
+    b.pages[i].title = value.clone()
+}
+
+pub fn Book.set_body(mut b: Book, id: u64, value: str) {
+    let i = b.find(id) ?? return
+    b.pages[i].body = value.clone()
+}
+
+/// Records that a page was changed, without the copy and round trip that `apply` makes.
+pub fn Book.stamp(mut b: Book, id: u64, now: u64) {
+    let i = b.find(id) ?? return
+    b.pages[i].edited = now
+}
+
+/// Whether there is a page with this id outside Trash.
+pub fn Book.has(b: Book, id: u64) -> bool { b.find(id) is .Some(_) }
+
+pub fn Book.icon(b: Book, id: u64) -> str {
+    let i = b.find(id) ?? return ""
+    b.pages[i].icon.clone()
+}
+
+/// The page above, or 0.
+pub fn Book.parent(b: Book, id: u64) -> u64 {
+    let i = b.find(id) ?? return 0
+    b.pages[i].parent
+}
+
+pub fn Book.toggle(mut b: Book, id: u64) {
+    if b.expanded.contains(id) {
+        b.expanded.retain { x => x != id }
+    } else {
+        b.expanded.push(id)
+    }
+}
+
+priv fn Book.walk(b: Book, parent: u64, depth: u64, mut out: Vec<Row>) {
+    if depth > 32 { return }
+    for p in b.pages {
+        if p.parent != parent || p.trash { continue }
+        let expandable = false
+        for c in b.pages {
+            if c.parent == p.id && !c.trash { expandable = true }
+        }
+        let open = b.expanded.contains(p.id)
+        let label = if p.title.is_empty() { "Untitled" } else { p.title.clone() }
+        out.push(Row { id: p.id, label, depth, expandable, open })
+        if open { b.walk(p.id, depth + 1, mut out) }
+    }
+}
+
+/// The sidebar tree, top to bottom.
+pub fn Book.tree(b: Book) -> Vec<Row> {
+    let out: Vec<Row> = []
+    b.walk(0, 0, mut out)
+    out
+}
+
+pub struct Change {
+    value: str = ""
+    num: u64 = 0
+    now: u64 = 0
+}
+
+/// Runs one engine operation; false leaves the workspace unchanged.
+pub fn Book.apply(mut b: Book, op: str, id: u64, c: Change) -> bool {
+    let out = run(Request { pages: b.pages.clone(), op: op.clone(), id, value: c.value.clone(), num: c.num, now: c.now, floor: b.floor })
+    let pages = std.json.decode<Vec<Page>>(out) catch { std.json.Bad { .. } => return false }
+    b.pages = move pages
+    for p in b.pages { b.floor = std.num.max(b.floor, p.id + 1) }
+    true
+}
+
+/// The id the next created page will get.
+pub fn Book.next_id(b: Book) -> u64 {
+    let next = std.num.max(1u64, b.floor)
+    for p in b.pages { next = std.num.max(next, p.id + 1) }
+    next
+}
+
+pub struct Info {
+    id: u64
+    parent: u64 = 0
+    label: str = ""
+    title: str = ""
+    icon: str = ""
+    body: str = ""
+    intro: str = ""
+    table: str = ""
+    primary: str = ""
+    cover: str = ""
+    stage: str = ""
+    favorite: bool = false
+    trash: bool = false
+    /// Milliseconds since 1970 of the last change.
+    edited: u64 = 0
+}
+
+priv fn info_of(p: Page) -> Info {
+    let label = if p.title.is_empty() { "Untitled" } else { p.title.clone() }
+    Info { id: p.id, parent: p.parent, label, title: p.title.clone(), icon: p.icon.clone(), body: p.body.clone(), intro: p.intro.clone(), table: p.table.clone(), primary: p.primary.clone(), cover: p.cover.clone(), stage: p.stage.clone(), favorite: p.favorite, trash: p.trash, edited: p.edited }
+}
+
+pub fn Book.info(b: Book, id: u64) -> Option<Info> {
+    for p in b.pages {
+        if p.id == id { return .Some(info_of(p)) }
+    }
+    .None
+}
+
+/// Every page outside Trash, including those under a trashed parent's siblings.
+pub fn Book.live(b: Book) -> Vec<Info> {
+    let index = Map.new<u64, u64>()
+    for i in 0..b.pages.len() { index.insert(b.pages[i].id, i) }
+    let out: Vec<Info> = []
+    for p in b.pages {
+        if !chain(b.pages, index, p.id, 0) { out.push(info_of(p)) }
+    }
+    out
+}
+
+pub fn Book.trashed(b: Book) -> Vec<Info> {
+    let out: Vec<Info> = []
+    for p in b.pages {
+        if p.trash { out.push(info_of(p)) }
+    }
+    out
+}
+
+pub struct Column {
+    at: u64
+    key: str
+    name: str
+    kind: str
+    choices: Vec<str>
+}
+
+pub fn Book.columns(b: Book, db: u64) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for p in b.pages {
+        if p.id != db { continue }
+        for n in 0..p.columns.len() {
+            if n >= p.schema.len() { break }
+            let choices: Vec<str> = []
+            for c in p.schema[n].choices { choices.push(c.name.clone()) }
+            out.push(Column { at: n, key: "p${p.schema[n].id}", name: p.columns[n].clone(), kind: p.schema[n].kind.clone(), choices })
+        }
+    }
+    out
+}
+
+pub fn Book.stages(b: Book, db: u64) -> Vec<str> {
+    for p in b.pages {
+        if p.id == db { return p.stages.clone() }
+    }
+    []
+}
+
+pub fn Book.cell(b: Book, row: u64, at: u64) -> str {
+    for p in b.pages {
+        if p.id == row { return p.cells.get_cloned(at) ?? "" }
+    }
+    ""
+}
+
+/// Row ids as the current view filters and sorts them.
+pub fn Book.rows(b: Book, db: u64) -> Vec<u64> {
+    for i in 0..b.pages.len() {
+        if b.pages[i].id != db { continue }
+        return std.json.decode<Vec<u64>>(rows(b.pages, i, "")) catch { std.json.Bad { .. } => return [] }
+    }
+    []
+}
+
+pub struct Shape {
+    board: bool = false
+    sort: str = ""
+    desc: bool = false
+    filter: str = ""
+    group: str = ""
+    hidden: Vec<str> = []
+    order: Vec<str> = []
+    totals: Vec<str> = []
+    widths: Vec<Size> = []
+    frozen: str = ""
+    filters: Vec<Filter> = []
+    views: Vec<Tab> = []
+}
+
+@derive(std.Json)
+pub struct Size {
+    key: str
+    px: u64
+}
+
+@derive(std.Json)
+pub struct Filter {
+    key: str
+    op: str
+    value: str
+}
+
+pub struct Tab {
+    id: u64
+    name: str
+    active: bool
+}
+
+priv fn Book.view_at(b: Book, db: u64) -> Option<(u64, u64)> {
+    for i in 0..b.pages.len() {
+        if b.pages[i].id != db { continue }
+        for v in 0..b.pages[i].views.len() {
+            if b.pages[i].views[v].id == b.pages[i].view { return .Some((i, v)) }
+        }
+    }
+    .None
+}
+
+pub fn Book.shape(b: Book, db: u64) -> Shape {
+    let .Some((i, v)) = b.view_at(db) else { return Shape {} }
+    let shape = Shape { board: b.pages[i].views[v].layout == "board", group: b.pages[i].views[v].group.clone(), hidden: b.pages[i].views[v].hidden.clone(), order: b.pages[i].views[v].order.clone() }
+    shape.frozen = b.pages[i].views[v].frozen.clone()
+    for width in b.pages[i].views[v].widths { shape.widths.push(Size { key: width.key.clone(), px: width.px }) }
+    for total in b.pages[i].views[v].totals { shape.totals.push(total.key.clone()) }
+    for view in b.pages[i].views {
+        shape.views.push(Tab { id: view.id, name: view.name.clone(), active: view.id == b.pages[i].view })
+    }
+    for rule in b.pages[i].views[v].filters {
+        shape.filters.push(Filter { key: rule.key.clone(), op: rule.op.clone(), value: rule.value.clone() })
+    }
+    for order in b.pages[i].views[v].sorts {
+        shape.sort = order.key.clone()
+        shape.desc = order.desc
+        break
+    }
+    for rule in b.pages[i].views[v].filters {
+        if rule.key == "title" { shape.filter = rule.value.clone() }
+    }
+    shape
+}
+
+pub fn Book.set_layout(mut b: Book, db: u64, board: bool) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    b.pages[i].views[v].layout = if board { "board" } else { "table" }
+}
+
+fn toggled(list: Vec<str>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let had = false
+    for item in list {
+        if item == key { had = true } else { out.push(item.clone()) }
+    }
+    if !had { out.push(key.clone()) }
+    out
+}
+
+pub fn Book.add_view(mut b: Book, db: u64) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    let next = 1u64
+    for view in b.pages[i].views { next = std.num.max(next, view.id + 1) }
+    let copy = b.pages[i].views[v].clone()
+    copy.id = next
+    copy.name = "View $next"
+    b.pages[i].views.push(move copy)
+    b.pages[i].view = next
+}
+
+pub fn Book.use_view(mut b: Book, db: u64, id: u64) {
+    for p in mut b.pages {
+        if p.id == db { p.view = id }
+    }
+}
+
+pub fn Book.rename_view(mut b: Book, db: u64, name: str) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    b.pages[i].views[v].name = name.clone()
+}
+
+/// A database keeps at least one view.
+pub fn Book.remove_view(mut b: Book, db: u64) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    if b.pages[i].views.len() < 2 { return }
+    let kept: Vec<View> = []
+    for n in 0..b.pages[i].views.len() {
+        if n != v { kept.push(b.pages[i].views[n].clone()) }
+    }
+    b.pages[i].view = kept[0].id
+    b.pages[i].views = move kept
+}
+
+pub fn Book.toggle_hidden(mut b: Book, db: u64, key: str) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    b.pages[i].views[v].hidden = toggled(b.pages[i].views[v].hidden, key)
+}
+
+pub fn Book.group_by(mut b: Book, db: u64, key: str) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    b.pages[i].views[v].group = if b.pages[i].views[v].group == key { "" } else { key.clone() }
+}
+
+pub fn Book.toggle_total(mut b: Book, db: u64, key: str) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    let kept: Vec<Total> = []
+    let had = false
+    for total in b.pages[i].views[v].totals {
+        if total.key == key { had = true } else { kept.push(total.clone()) }
+    }
+    if !had { kept.push(Total { key: key.clone(), func: "count" }) }
+    b.pages[i].views[v].totals = move kept
+}
+
+pub fn Book.set_order(mut b: Book, db: u64, order: Vec<str>) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    b.pages[i].views[v].order = order.clone()
+}
+
+pub fn Book.set_width(mut b: Book, db: u64, key: str, px: u64) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    let kept: Vec<Width> = []
+    for width in b.pages[i].views[v].widths {
+        if width.key != key { kept.push(width.clone()) }
+    }
+    kept.push(Width { key: key.clone(), px: std.num.clamp(px, 70u64, 520u64) })
+    b.pages[i].views[v].widths = move kept
+}
+
+/// Freezes through this column, or unfreezes it.
+pub fn Book.freeze(mut b: Book, db: u64, key: str) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    b.pages[i].views[v].frozen = if b.pages[i].views[v].frozen == key { "" } else { key.clone() }
+}
+
+/// Replaces the rule on one property; an empty operator removes it.
+pub fn Book.set_filter(mut b: Book, db: u64, key: str, op: str, value: str) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    let kept: Vec<Rule> = []
+    let placed = false
+    for rule in b.pages[i].views[v].filters {
+        if rule.key != key { kept.push(rule.clone()) }
+        else if !op.is_empty() {
+            kept.push(Rule { key: key.clone(), op: op.clone(), value: value.clone() })
+            placed = true
+        }
+    }
+    if !placed && !op.is_empty() { kept.push(Rule { key: key.clone(), op: op.clone(), value: value.clone() }) }
+    b.pages[i].views[v].filters = move kept
+}
+
+/// Ascending, then descending, then unsorted.
+pub fn Book.cycle_sort(mut b: Book, db: u64, key: str) {
+    let shape = b.shape(db)
+    let .Some((i, v)) = b.view_at(db) else { return }
+    let sorts: Vec<Order> = []
+    if shape.sort != key { sorts.push(Order { key: key.clone() }) }
+    else if !shape.desc { sorts.push(Order { key: key.clone(), desc: true }) }
+    b.pages[i].views[v].sorts = move sorts
+}
+
+pub fn Book.filter_titles(mut b: Book, db: u64, value: str) {
+    let .Some((i, v)) = b.view_at(db) else { return }
+    let kept: Vec<Rule> = []
+    for rule in b.pages[i].views[v].filters {
+        if rule.key != "title" { kept.push(rule.clone()) }
+    }
+    if !value.is_empty() { kept.push(Rule { key: "title", op: "contains", value: value.clone() }) }
+    b.pages[i].views[v].filters = move kept
+}
+
+pub fn Book.search(b: Book, term: str) -> Vec<Info> {
+    let needle = std.text.lower(term.trim())
+    let out: Vec<Info> = []
+    for info in b.live() {
+        for p in b.pages {
+            if p.id == info.id && matches(p, needle) { out.push(info_of(p)) }
+        }
+    }
+    out
+}
+
+pub fn Book.markdown(b: Book, id: u64) -> str {
+    for p in b.pages {
+        if p.id == id { return markdown(p, b.pages) }
+    }
+    ""
+}
+
+test "engine operations change the open workspace" {
+    let b = Book.load(r#"{"pages":[{"id":1,"title":"DB","table":"T"}]}"#) ?? Book {}
+    assert b.apply("load", 0, Change {})
+    assert b.apply("create", 1, value: "row", num: 0)
+    assert b.apply("column", 1, value: "Notes")
+    assert b.apply("cell", 2, value: "hi")
+    assert b.cell(2, 0) == "hi"
+    assert b.columns(1).len() == 1
+    b.cycle_sort(1, "title")
+    assert b.shape(1).sort == "title"
+    b.filter_titles(1, "zzz")
+    assert b.rows(1).is_empty()
+    assert !b.apply("cell", 99, Change {})
+}
+
+test "a workspace survives a round trip and a body edit" {
+    let b = Book.load(r#"{"pages":[{"id":1,"title":"A","body":"x"},{"id":2,"parent":1}],"current":1}"#) ?? Book {}
+    b.set_body(1, "y")
+    assert b.tree().len() == 1
+    b.toggle(1)
+    assert b.tree().len() == 2
+    let again = Book.load(b.dump()) ?? Book {}
+    assert again.body(1) == "y"
+}

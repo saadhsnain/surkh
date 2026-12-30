@@ -1,0 +1,93 @@
+/// `--play`: a script of real input, sent through the window's own event routing without a window.
+///
+/// Commands, separated by `;` or new lines: `click X Y`, `dblclick X Y`, `rclick X Y`, `move X Y`, `drag X1 Y1 X2 Y2`,
+/// `wheel X Y DY`, `type TEXT` (write `\;` for a semicolon and `\n` for Enter), `key cmd+shift+z` (`cmd+backslash`), `wait MS`,
+/// `shot PATH`, `dump PATH`.
+namespace surkh
+
+@derive(Eq, Show)
+pub enum Command {
+    Click { x: f32, y: f32, times: u32 }
+    RightClick { x: f32, y: f32 }
+    Move { x: f32, y: f32 }
+    Drag { x: f32, y: f32, to_x: f32, to_y: f32 }
+    Wheel { x: f32, y: f32, dy: f32 }
+    Type { text: str }
+    Key { code: i32, mods: u32 }
+    Wait { ms: u64 }
+    Shot { path: str }
+    Dump { path: str }
+}
+
+/// The host's numbers for keys that are not a character.
+priv fn key_code(name: str) -> Option<i32> {
+    let code: i32 = match name {
+        "backslash" => 92, "tab" => 9, "enter" => 13, "escape" => 27, "space" => 32, "backspace" => 127
+        "up" => 63232, "down" => 63233, "left" => 63234, "right" => 63235
+        "delete" => 63272, "home" => 63273, "end" => 63275, "pageup" => 63276, "pagedown" => 63277
+        _ => {
+            if std.text.char_count(name) != 1 { return .None }
+            std.text.decode_char(name, 0).c.to_i32()
+        }
+    }
+    .Some(code)
+}
+
+priv fn read_key(text: str) -> Result<Command, str> {
+    let parts = text.split("+")
+    let mods: u32 = 0
+    for i in 0..parts.len() - 1 {
+        mods |= match std.text.lower(parts[i]) { "cmd" => 1u32, "shift" => 2u32, "opt" | "alt" => 4u32, "ctrl" => 8u32, _ => return .Err("unknown modifier in $text") }
+    }
+    let code = key_code(std.text.lower(parts[parts.len() - 1])) ?? return .Err("unknown key $text")
+    .Ok(.Key { code, mods })
+}
+
+priv fn numbers(words: Vec<str>, want: u64) -> Result<Vec<f32>, str> {
+    if words.len() != want + 1 { return .Err("${words[0]} takes $want numbers") }
+    let out: Vec<f32> = []
+    for i in 1..words.len() {
+        let w = words[i].clone()
+        let below = w.starts_with("-")
+        let digits = if below { w[1..].clone() } else { w.clone() }
+        let n = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } => return .Err("$w is not a number"), std.Overflow { .. } => return .Err("$w is too large") }
+        out.push(if below { -n.to_f32() } else { n.to_f32() })
+    }
+    .Ok(out)
+}
+
+priv fn read_command(line: str) -> Result<Command, str> {
+    let name = line.split(" ")[0].clone()
+    let rest = if line.len() > name.len() { line[name.len() + 1..].clone() } else { "" }
+    let words = [w.clone() for w in line.split(" ") if !w.is_empty()]
+    match name {
+        "type" => .Ok(.Type { text: rest.replace("\\n", "\n") })
+        "key" => read_key(rest.trim())
+        "shot" => .Ok(.Shot { path: rest.trim() })
+        "dump" => .Ok(.Dump { path: rest.trim() })
+        "click" | "dblclick" => match numbers(words, 2) { .Ok(n) => .Ok(.Click { x: n[0], y: n[1], times: if name == "click" { 1 } else { 2 } }), .Err(e) => .Err(e.clone()) }
+        "rclick" => match numbers(words, 2) { .Ok(n) => .Ok(.RightClick { x: n[0], y: n[1] }), .Err(e) => .Err(e.clone()) }
+        "move" => match numbers(words, 2) { .Ok(n) => .Ok(.Move { x: n[0], y: n[1] }), .Err(e) => .Err(e.clone()) }
+        "drag" => match numbers(words, 4) { .Ok(n) => .Ok(.Drag { x: n[0], y: n[1], to_x: n[2], to_y: n[3] }), .Err(e) => .Err(e.clone()) }
+        "wheel" => match numbers(words, 3) { .Ok(n) => .Ok(.Wheel { x: n[0], y: n[1], dy: n[2] }), .Err(e) => .Err(e.clone()) }
+        "wait" => match numbers(words, 1) { .Ok(n) => .Ok(.Wait { ms: n[0].to_u64() }), .Err(e) => .Err(e.clone()) }
+        _ => .Err("unknown command $name")
+    }
+}
+
+/// Reads a script, or says which command is wrong.
+pub fn read_script(script: str) -> Result<Vec<Command>, str> {
+    // A stand-in keeps `\;` whole while the script is cut.
+    let held = script.replace("\\;", "\u{1}")
+    let out: Vec<Command> = []
+    for part in held.replace("\n", ";").split(";") {
+        let line = part.replace("\u{1}", ";")
+        // The words of `type` keep their spaces at the end.
+        let from: u64 = 0
+        while from < line.len() && line.byte(from) == ' ' { from += 1 }
+        let command = line[from..].clone()
+        if command.is_empty() { continue }
+        match read_command(command) { .Ok(c) => out.push(c.clone()), .Err(why) => return .Err(why.clone()) }
+    }
+    .Ok(out)
+}

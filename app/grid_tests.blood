@@ -1,0 +1,101 @@
+namespace surkh
+
+priv fn grid_state(page: u64) -> State {
+    let adv = rich.Advances.new() { _face, _letter => 0.55 }
+    let s = State.new(sample_book(), Type { kit: draw.Kit { adv: move adv, look: theme.Theme.light() }, rise: [0.36 for _ in 0..rich.FACES] }, 1180.0, 780.0)
+    s.go(page)
+    s
+}
+
+priv fn grid_send(mut s: State, move msg: GridMsg) { let _ = update(mut s, .Grid { msg: move msg }, ui.Cmds.new<Msg>()) }
+
+priv fn grid_key(s: State, name: str) -> str {
+    for p in s.grid.sheet.props { if p.name == name { return p.key.clone() } }
+    ""
+}
+
+/// A press and release in the middle of a cell.
+priv fn grid_press_cell(mut s: State, row: u64, name: str) {
+    let at = s.cell_rect(row, grid_key(s, name))
+    let (ox, oy) = s.area_origin()
+    let x = at.x - ox + at.w / 2.0
+    let y = at.y - oy + at.h / 2.0
+    grid_send(mut s, .Down { x, y, menu: false })
+    grid_send(mut s, .Up { x, y })
+}
+
+priv fn grid_value(s: State, row: u64, name: str) -> str {
+    let key = grid_key(s, name)
+    let c = s.grid.sheet.props.find_index({ p => p.key == key }) ?? return ""
+    for r in s.grid.sheet.rows { if r.id == row { return r.values[c].clone() } }
+    ""
+}
+
+test "a typed cell is saved on Enter, which moves down, and Escape leaves it" {
+    let s = grid_state(2)
+    grid_press_cell(mut s, 3, "Accommodation")
+    grid_send(mut s, .Typed { text: "Serena" })
+    grid_send(mut s, .Commit { step: .Down })
+    assert grid_value(s, 3, "Accommodation") == "Serena"
+    assert s.grid.edit is .Some(e) && e.row == 4 && e.text == "Karimabad inn"
+    grid_send(mut s, .Typed { text: "gone" })
+    grid_send(mut s, .Cancel)
+    assert s.grid.edit is .None && grid_value(s, 4, "Accommodation") == "Karimabad inn"
+}
+
+test "an option is renamed with its rows, and never onto another's name" {
+    let s = grid_state(2)
+    let at = ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    grid_send(mut s, .Show { pop: .Options { key: "status" }, at })
+    grid_send(mut s, .OptionTyped { old: "Booked", text: "Reserved" })
+    grid_send(mut s, .Commit { step: .Stay })
+    assert grid_value(s, 3, "Status") == "Reserved"
+    grid_send(mut s, .OptionTyped { old: "Reserved", text: "Planning" })
+    grid_send(mut s, .Commit { step: .Stay })
+    assert grid_value(s, 3, "Status") == "Reserved" && s.head.toast == "An option with this name already exists."
+}
+
+test "a deleted property takes its filter and sort out of sight" {
+    let s = grid_state(2)
+    let key = grid_key(s, "Dates")
+    grid_send(mut s, .Do { act: .Filter { key: key.clone() } })
+    grid_send(mut s, .Do { act: .Sort { key: key.clone(), desc: true } })
+    assert s.has_chips()
+    grid_send(mut s, .Do { act: .AskDelete { key: key.clone() } })
+    grid_send(mut s, .Do { act: .Delete })
+    assert grid_key(s, "Dates") == "" && !s.has_chips()
+}
+
+test "a new view is shown with its settings, whose name may be emptied and typed again" {
+    let s = grid_state(2)
+    grid_send(mut s, .Do { act: .NewView { board: true } })
+    assert s.grid.sheet.board && s.grid.panel == .Some(.Root) && s.grid.typed == "Board"
+    grid_send(mut s, .Typed { text: "" })
+    assert s.grid.typed == ""
+    grid_send(mut s, .Typed { text: "Trip" })
+    assert s.grid.sheet.views[1].name == "Trip"
+}
+
+test "a card dragged to another column takes its status" {
+    let s = grid_state(2)
+    grid_send(mut s, .Do { act: .NewView { board: true } })
+    grid_send(mut s, .Close)
+    let x: f32 = 20.0
+    let card = s.grid.geo.cards[0][0]
+    let y = BOARD_TOP + card.y + 10.0
+    let over = x + s.board_column() + BOARD_GAP
+    grid_send(mut s, .Down { x, y, menu: false })
+    grid_send(mut s, .Move { x: over, y })
+    grid_send(mut s, .Up { x: over, y })
+    assert grid_value(s, 3, "Status") == "Planning" && s.screen == .Page && s.book.current == 2
+}
+
+test "a click beside the field over a cell moves the field to the cell under it" {
+    let s = grid_state(2)
+    grid_press_cell(mut s, 3, "Accommodation")
+    grid_send(mut s, .Typed { text: "Serena" })
+    let at = s.cell_rect(5, grid_key(s, "Dates"))
+    grid_send(mut s, .Away { x: at.x + 5.0, y: at.y + 5.0 })
+    assert grid_value(s, 3, "Accommodation") == "Serena"
+    assert s.grid.edit is .Some(e) && e.row == 5 && e.text == "Apr 10 – 13"
+}

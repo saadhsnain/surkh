@@ -1,0 +1,24 @@
+/// One line of text, painted.
+namespace kit
+
+/// The size of the text in controls.
+pub const TEXT: f32 = 13.5
+/// The size of hints, headings in menus and keycaps.
+pub const SMALL: f32 = 12.0
+
+/// Paints one line, centred in the height `h`. Text wider than `w` is shortened with an ellipsis.
+pub fn label<M>(mut v: ui.View<M>, text: str, x: f32, y: f32, w: f32, h: f32, size: f32, color: ui.Color, font: u8, align: ui.TextAlign) {
+    if w <= 0.0 { return }
+    // A box with room for one line only, so that Blood cuts the line instead of wrapping it.
+    let line = std.num.min(h, size * 1.4)
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect { x, y: y + (h - line) / 2.0, w, h: line }
+        color
+        font: ui.Font.aligned(size, font, align)
+    })
+}
+
+/// How wide `text` is on one line.
+pub fn text_width<M>(mut v: ui.View<M>, text: str, size: f32, font: u8) -> f32 {
+    v.measure_text(text, ui.Font.sized(size, font))
+}

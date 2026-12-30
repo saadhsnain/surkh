@@ -1,0 +1,547 @@
+/// A database as a screen shows it, derived once per change, and the changes the table makes that `Book.apply` cannot.
+namespace core
+
+/// Option colours, in the order they are handed out to options without one.
+pub const COLORS: [str; 8] = ["green", "amber", "gray", "blue", "purple", "red", "pink", "brown"]
+
+/// The kinds a property can have, as (kind, label).
+pub const KINDS: [(str, str); 11] = [
+    ("text", "Text"), ("number", "Number"), ("select", "Select"), ("multi", "Multi-select"), ("date", "Date"),
+    ("checkbox", "Checkbox"), ("url", "URL"), ("email", "Email"), ("phone", "Phone"), ("created", "Created time"),
+    ("edited", "Edited time"),
+]
+
+pub fn kind_label(kind: str) -> str {
+    for (k, label) in KINDS { if k == kind { return label.clone() } }
+    if kind == "status" { "Status" } else { "Title" }
+}
+
+pub fn has_options(kind: str) -> bool { kind == "select" || kind == "multi" || kind == "status" }
+
+pub fn groupable(kind: str) -> bool { kind == "select" || kind == "status" || kind == "checkbox" }
+
+/// A value that a person types into the cell.
+pub fn typed_kind(kind: str) -> bool {
+    kind == "title" || kind == "text" || kind == "number" || kind == "url" || kind == "email" || kind == "phone"
+}
+
+pub fn is_checked(value: str) -> bool { ticked(value) }
+
+pub struct Opt { name: str, color: str }
+
+pub struct Prop {
+    /// "title", "status" or "p<id>".
+    key: str
+    name: str
+    kind: str
+    /// The property's place in the row's cells; `NONE` for the title and the status.
+    at: u64
+    options: Vec<Opt> = []
+    /// The width the reader chose, or 0.
+    px: u64 = 0
+    wrap: bool = false
+    hidden: bool = false
+    /// Stays in place when the table scrolls sideways.
+    frozen: bool = false
+    /// The chosen calculation and what it gives for the rows on show.
+    func: str = ""
+    sum: str = ""
+}
+
+pub const NONE: u64 = 0xffffffffffffffffu64
+
+pub struct Line {
+    id: u64
+    icon: str
+    /// Stored values, one for each property in `Sheet.props`.
+    values: Vec<str>
+    /// The same as a person reads them: dates and times are spelled out.
+    shown: Vec<str>
+}
+
+pub struct Group {
+    /// What a row dropped or made here gets.
+    value: str
+    label: str
+    /// Empty when the label is not an option.
+    color: str
+    /// Indices into `Sheet.rows`.
+    rows: Vec<u64>
+}
+
+pub struct ViewTab { id: u64, name: str, board: bool }
+
+pub struct Sheet {
+    db: u64 = 0
+    name: str = ""
+    /// Every property, in the view's order, hidden ones too.
+    props: Vec<Prop> = []
+    /// The rows of the view, filtered, searched and sorted.
+    rows: Vec<Line> = []
+    /// Empty when the view is not grouped.
+    groups: Vec<Group> = []
+    /// The key of the property the groups come from, or empty.
+    group: str = ""
+    board: bool = false
+    /// Page icons are not shown.
+    plain: bool = false
+    views: Vec<ViewTab> = []
+    view: u64 = 0
+    filters: Vec<Filter> = []
+    sorts: Vec<SortRule> = []
+}
+
+pub struct SortRule { key: str, desc: bool }
+
+/// The conditions a filter can have for a kind, as (operator, words).
+pub fn operators(kind: str) -> Vec<(str, str)> {
+    let blank: Vec<(str, str)> = [("empty", "is empty"), ("not_empty", "is not empty")]
+    let out: Vec<(str, str)> = match kind {
+        "checkbox" => return [("checked", "is checked"), ("unchecked", "is unchecked")]
+        "number" => [("is", "="), ("is_not", "≠"), ("gt", ">"), ("lt", "<"), ("ge", "≥"), ("le", "≤")]
+        "date" => [("is", "is"), ("before", "is before"), ("after", "is after")]
+        "select" | "status" => [("is", "is"), ("is_not", "is not")]
+        "multi" => [("is", "contains"), ("is_not", "does not contain")]
+        "created" | "edited" => []
+        _ => [("contains", "contains"), ("not_contains", "does not contain"), ("is", "is"), ("is_not", "is not")]
+    }
+    out.append_cloned(blank)
+    out
+}
+
+pub fn needs_value(op: str) -> bool { op != "empty" && op != "not_empty" && op != "checked" && op != "unchecked" }
+
+pub fn totals_for(kind: str) -> Vec<(str, str)> {
+    if kind == "checkbox" {
+        return [("count", "Count all"), ("checked", "Checked"), ("unchecked", "Unchecked"), ("percent_checked", "Percent checked")]
+    }
+    let out: Vec<(str, str)> = [("count", "Count all"), ("filled", "Count filled"), ("empty", "Count empty"), ("unique", "Count unique"), ("percent", "Percent filled")]
+    if kind == "number" {
+        let more: Vec<(str, str)> = [("sum", "Sum"), ("average", "Average"), ("median", "Median"), ("min", "Min"), ("max", "Max")]
+        out.append_cloned(more)
+    }
+    if kind == "date" {
+        let more: Vec<(str, str)> = [("earliest", "Earliest"), ("latest", "Latest")]
+        out.append_cloned(more)
+    }
+    out
+}
+
+priv fn grouped(whole: u64) -> str {
+    let digits = "$whole"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// A number with at most two decimals and commas between thousands.
+pub fn plain_number(value: f64) -> str {
+    let minus = value < 0.0
+    let cents = std.f64.round(std.f64.abs(value) * 100.0).to_u64()
+    let out = grouped(cents / 100)
+    let part = cents % 100
+    if part > 0 {
+        out.push(if part % 10 == 0 { ".${part / 10}" } else if part < 10 { ".0$part" } else { ".$part" })
+    }
+    if minus && cents > 0 { "-$out" } else { out }
+}
+
+priv fn is_date(value: str) -> bool {
+    if value.len() != 10 { return false }
+    for i in 0..10u64 {
+        let c = value.byte(i)
+        if i == 4 || i == 7 { if c != '-' { return false } } else if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn share(count: u64, of: u64) -> str { if of == 0 { "0%" } else { "${(count * 100 + of / 2) / of}%" } }
+
+/// The calculation under a column, over the stored values of the rows on show.
+pub fn total(func: str, values: Vec<str>) -> str {
+    let n = values.len()
+    let filled: Vec<str> = []
+    let ticks: u64 = 0
+    for v in values {
+        if !v.is_empty() { filled.push(v.clone()) }
+        if ticked(v) { ticks += 1 }
+    }
+    match func {
+        "count" => return "$n"
+        "filled" => return "${filled.len()}"
+        "empty" => return "${n - filled.len()}"
+        "unique" => {
+            let seen = Set.new<str>()
+            for v in filled { for part in v.split("\n") { let _ = seen.insert(part.clone()) } }
+            return "${seen.len()}"
+        }
+        "percent" => return share(filled.len(), n)
+        "checked" => return "$ticks"
+        "unchecked" => return "${n - ticks}"
+        "percent_checked" => return share(ticks, n)
+        "earliest" | "latest" => {
+            let best = ""
+            for v in filled {
+                if !is_date(v) { continue }
+                if best.is_empty() || (func == "earliest" && v < best) || (func == "latest" && v > best) { best = v.clone() }
+            }
+            return if best.is_empty() { "–" } else { spoken_date(best) }
+        }
+        _ => ()
+    }
+    let numbers: Vec<f64> = []
+    for v in filled { if number(v) is .Some(x) { numbers.push(x) } }
+    numbers.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let count = numbers.len()
+    let sum: f64 = 0.0
+    for x in numbers { sum += x }
+    if func == "sum" { return plain_number(sum) }
+    if count == 0 { return "–" }
+    let mid = count / 2
+    match func {
+        "average" => plain_number(sum / count.to_f64())
+        "median" => plain_number(if count % 2 == 1 { numbers[mid] } else { (numbers[mid - 1] + numbers[mid]) / 2.0 })
+        "min" => plain_number(numbers[0])
+        "max" => plain_number(numbers[count - 1])
+        _ => ""
+    }
+}
+
+pub const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// Days since 1 January 1970, for a date after it (Howard Hinnant's civil calendar).
+pub fn days_of(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// Year, month and day of a day since 1 January 1970.
+pub fn date_of(days: u64) -> (u64, u64, u64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day)
+}
+
+/// `2026-04-03` from its parts.
+pub fn stored_date(year: u64, month: u64, day: u64) -> str {
+    "$year-${if month < 10 { "0" } else { "" }}$month-${if day < 10 { "0" } else { "" }}$day"
+}
+
+/// The parts of a stored date, or None for other text.
+pub fn date_parts(value: str) -> Option<(u64, u64, u64)> {
+    if !is_date(value) { return .None }
+    let y = std.num.parse_u64(value[0..4]) ?? return .None
+    let m = std.num.parse_u64(value[5..7]) ?? return .None
+    let d = std.num.parse_u64(value[8..10]) ?? return .None
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    .Some((y, m, d))
+}
+
+/// `3 Apr 2026` for a stored date; other text as it is.
+pub fn spoken_date(value: str) -> str {
+    let (y, m, d) = date_parts(value) ?? return value.clone()
+    "$d ${MONTHS[m - 1][0..3]} $y"
+}
+
+priv fn stamp_words(ms: u64) -> str {
+    if ms == 0 { return "" }
+    let (y, m, d) = date_of(ms / 86_400_000)
+    "$d ${MONTHS[m - 1][0..3]} $y"
+}
+
+priv fn tint_name(color: str, at: u64) -> str {
+    if color.is_empty() { COLORS[at % COLORS.len()].clone() } else { color.clone() }
+}
+
+priv fn options_of(db: Page, kind: str, at: u64) -> Vec<Opt> {
+    let out: Vec<Opt> = []
+    if kind == "status" {
+        for i in 0..db.stages.len() {
+            out.push(Opt { name: db.stages[i].clone(), color: tint_name(db.tints.get_cloned(i) ?? "", i) })
+        }
+    } else if has_options(kind) && at < db.schema.len() {
+        for i in 0..db.schema[at].choices.len() {
+            out.push(Opt { name: db.schema[at].choices[i].name.clone(), color: tint_name(db.schema[at].choices[i].color, i) })
+        }
+    }
+    out
+}
+
+priv fn Book.page_at(b: Book, id: u64) -> Option<u64> {
+    for i in 0..b.pages.len() { if b.pages[i].id == id && !b.pages[i].trash { return .Some(i) } }
+    .None
+}
+
+/// The page and the place of its current view.
+priv fn Book.open_view(b: Book, db: u64) -> Option<(u64, u64)> {
+    let i = b.page_at(db) ?? return .None
+    for v in 0..b.pages[i].views.len() { if b.pages[i].views[v].id == b.pages[i].view { return .Some((i, v)) } }
+    .None
+}
+
+/// Every property of a database in the order of `view`, without rows or sums.
+priv fn props_of(db: Page, view: View) -> Vec<Prop> {
+    let all: Vec<Prop> = [Prop { key: "title", name: db.primary.clone(), kind: "title", at: NONE }]
+    for n in 0..db.columns.len() {
+        if n >= db.schema.len() { break }
+        let kind = db.schema[n].kind.clone()
+        all.push(Prop { key: "p${db.schema[n].id}", name: db.columns[n].clone(), options: options_of(db, kind, n), kind, at: n })
+    }
+    all.push(Prop { key: "status", name: "Status", kind: "status", at: NONE, options: options_of(db, "status", 0) })
+    // Listed columns first in their saved order, then the rest as they were.
+    let out: Vec<Prop> = []
+    for key in view.order {
+        if all.find_index({ p => p.key == key }) is .Some(i) && out.find_index({ p => p.key == key }) is .None { out.push(all[i].clone()) }
+    }
+    for p in all { if out.find_index({ q => q.key == p.key }) is .None { out.push(p.clone()) } }
+    let frozen = out.find_index({ p => p.key == view.frozen })
+    for i in 0..out.len() {
+        let key = out[i].key.clone()
+        for w in view.widths { if w.key == key { out[i].px = w.px } }
+        for t in view.totals { if t.key == key { out[i].func = t.func.clone() } }
+        out[i].wrap = view.wrap.contains(key)
+        out[i].hidden = view.hidden.contains(key) && key != "title"
+        out[i].frozen = frozen is .Some(f) && i <= f
+    }
+    out
+}
+
+priv fn value_of(db: Page, row: Page, p: Prop) -> str {
+    match p.kind {
+        "title" => row.title.clone()
+        "status" => if row.stage.is_empty() { db.stages.get_cloned(0) ?? "" } else { row.stage.clone() }
+        "created" => if row.created == 0 { "" } else { stored_of(row.created) }
+        "edited" => if row.edited == 0 { "" } else { stored_of(row.edited) }
+        _ => row.cells.get_cloned(p.at) ?? ""
+    }
+}
+
+priv fn stored_of(ms: u64) -> str {
+    let (y, m, d) = date_of(ms / 86_400_000)
+    stored_date(y, m, d)
+}
+
+priv fn line_of(db: Page, row: Page, props: Vec<Prop>) -> Line {
+    let values: Vec<str> = []
+    let shown: Vec<str> = []
+    for p in props {
+        let v = value_of(db, row, p)
+        shown.push(match p.kind {
+            "date" => spoken_date(v)
+            "created" => stamp_words(row.created)
+            "edited" => stamp_words(row.edited)
+            "multi" => v.replace("\n", ", ")
+            _ => v.clone()
+        })
+        values.push(v)
+    }
+    Line { id: row.id, icon: row.icon.clone(), values, shown }
+}
+
+priv fn groups_of(p: Prop, at: u64, rows: Vec<Line>) -> Vec<Group> {
+    let out: Vec<Group> = []
+    if p.kind == "checkbox" {
+        out.push(Group { value: "true", label: "Checked · ${p.name}", color: "", rows: [] })
+        out.push(Group { value: "", label: "Unchecked · ${p.name}", color: "", rows: [] })
+        for i in 0..rows.len() { out[if ticked(rows[i].values[at]) { 0 } else { 1 }].rows.push(i) }
+        return out
+    }
+    for o in p.options { out.push(Group { value: o.name.clone(), label: o.name.clone(), color: o.color.clone(), rows: [] }) }
+    let rest = out.len()
+    if p.kind != "status" { out.push(Group { value: "", label: "No ${p.name}", color: "", rows: [] }) }
+    for i in 0..rows.len() {
+        let v = rows[i].values[at].clone()
+        let k = out.find_index({ g => g.value == v }) ?? rest
+        if k < out.len() { out[k].rows.push(i) }
+    }
+    out
+}
+
+/// What the current view of database `db` shows; `term` searches its rows. None when `db` is not a database.
+pub fn Book.sheet(b: Book, db: u64, term: str) -> Option<Sheet> {
+    let i = b.page_at(db) ?? return .None
+    let (_, v) = b.open_view(db) ?? return .None
+    if b.pages[i].table.is_empty() { return .None }
+    let props = props_of(b.pages[i], b.pages[i].views[v])
+    let at = Map.new<u64, u64>()
+    for j in 0..b.pages.len() { at.insert(b.pages[j].id, j) }
+    let ids = std.json.decode<Vec<u64>>(rows(b.pages, i, term)) catch { std.json.Bad { .. } => return .None }
+    let lines: Vec<Line> = []
+    for id in ids { if at.lookup(id) is .Some(j) { lines.push(line_of(b.pages[i], b.pages[j], props)) } }
+    for c in 0..props.len() {
+        if props[c].func.is_empty() || !totals_for(props[c].kind).any({ t => t.0 == props[c].func }) { continue }
+        let values = [line.values[c].clone() for line in lines]
+        let sum = total(props[c].func, values)
+        props[c].sum = sum
+    }
+    let view = b.pages[i].views[v].clone()
+    let board = view.layout == "board"
+    let column = props.find_index({ p => p.key == view.group && groupable(p.kind) })
+    if column is .None && board { column = props.find_index({ p => p.kind == "status" }) }
+    let none: Vec<Group> = []
+    let (group, groups) = match column {
+        .Some(c) => (props[c].key.clone(), groups_of(props[c], c, lines))
+        .None => ("", none)
+    }
+    // A rule outlives its property; only the live ones are shown.
+    let filters = [Filter { key: r.key.clone(), op: r.op.clone(), value: r.value.clone() } for r in view.filters if props.any({ p => p.key == r.key })]
+    let sorts = [SortRule { key: o.key.clone(), desc: o.desc } for o in view.sorts if props.any({ p => p.key == o.key })]
+    .Some(Sheet {
+        db
+        name: b.pages[i].table.clone()
+        props
+        rows: lines
+        groups
+        group
+        board
+        plain: view.plain
+        views: [ViewTab { id: x.id, name: x.name.clone(), board: x.layout == "board" } for x in b.pages[i].views]
+        view: view.id
+        filters
+        sorts
+    })
+}
+
+pub fn Book.set_filters(mut b: Book, db: u64, rules: Vec<Filter>) {
+    let (i, v) = b.open_view(db) ?? return
+    b.pages[i].views[v].filters = [Rule { key: r.key.clone(), op: r.op.clone(), value: r.value.clone() } for r in rules]
+}
+
+pub fn Book.set_sorts(mut b: Book, db: u64, sorts: Vec<SortRule>) {
+    let (i, v) = b.open_view(db) ?? return
+    b.pages[i].views[v].sorts = [Order { key: o.key.clone(), desc: o.desc } for o in sorts]
+}
+
+/// An empty `func` calculates nothing.
+pub fn Book.set_total(mut b: Book, db: u64, key: str, func: str) {
+    let (i, v) = b.open_view(db) ?? return
+    let kept: Vec<Total> = []
+    for t in b.pages[i].views[v].totals { if t.key != key { kept.push(t.clone()) } }
+    if !func.is_empty() { kept.push(Total { key: key.clone(), func: func.clone() }) }
+    b.pages[i].views[v].totals = move kept
+}
+
+pub fn Book.toggle_wrap(mut b: Book, db: u64, key: str) {
+    let (i, v) = b.open_view(db) ?? return
+    b.pages[i].views[v].wrap = toggled(b.pages[i].views[v].wrap, key)
+}
+
+pub fn Book.toggle_plain(mut b: Book, db: u64) {
+    let (i, v) = b.open_view(db) ?? return
+    b.pages[i].views[v].plain = !b.pages[i].views[v].plain
+}
+
+pub fn Book.set_group(mut b: Book, db: u64, key: str) {
+    let (i, v) = b.open_view(db) ?? return
+    b.pages[i].views[v].group = key.clone()
+}
+
+pub fn Book.set_hidden(mut b: Book, db: u64, hidden: Vec<str>) {
+    let (i, v) = b.open_view(db) ?? return
+    b.pages[i].views[v].hidden = hidden.clone()
+}
+
+priv fn Book.next_view(b: Book, i: u64) -> u64 {
+    let next = 1u64
+    for view in b.pages[i].views { next = std.num.max(next, view.id + 1) }
+    next
+}
+
+/// Adds an empty table or board view and shows it.
+pub fn Book.new_view(mut b: Book, db: u64, board: bool) {
+    let i = b.page_at(db) ?? return
+    let id = b.next_view(i)
+    let (name, layout) = if board { ("Board", "board") } else { ("Table", "table") }
+    b.pages[i].views.push(View { id, name, layout })
+    b.pages[i].view = id
+}
+
+/// Copies the current view and shows the copy.
+pub fn Book.copy_view(mut b: Book, db: u64) {
+    let (i, v) = b.open_view(db) ?? return
+    let id = b.next_view(i)
+    let copy = b.pages[i].views[v].clone()
+    copy.id = id
+    copy.name = "${copy.name} (copy)"
+    b.pages[i].views.push(move copy)
+    b.pages[i].view = id
+}
+
+/// Adds, renames, recolours, moves or deletes an option of the status (`status`) or of property `at`.
+/// `op` is "choice", "recolor" or "reorder"; see `change_choice`.
+pub fn Book.option(mut b: Book, db: u64, op: str, status: bool, at: u64, old: str, value: str) -> bool {
+    let out = run(Request { pages: b.pages.clone(), op: op.clone(), id: db, num: if status { 0 } else { at }, value: value.clone(), filter: old.clone(), order: if status { "status" } else { "" }, floor: b.floor })
+    let pages = std.json.decode<Vec<Page>>(out) catch { std.json.Bad { .. } => return false }
+    b.pages = move pages
+    true
+}
+
+/// Writes a value the way its kind stores it.
+pub fn Book.set_value(mut b: Book, db: u64, row: u64, key: str, value: str, now: u64) -> bool {
+    if key == "title" { return b.apply("title", row, value: value.clone(), now: now) }
+    if key == "status" { return b.apply("stage", row, value: value.clone(), now: now) }
+    let i = b.page_at(db) ?? return false
+    for n in 0..b.pages[i].schema.len() {
+        if key == "p${b.pages[i].schema[n].id}" { return b.apply("cell", row, value: value.clone(), num: n, now: now) }
+    }
+    false
+}
+
+/// Adds a property of `kind`, beside another when `beside` names one. Returns its key.
+pub fn Book.add_property(mut b: Book, db: u64, name: str, kind: str, beside: str, after: bool, now: u64) -> str {
+    let at = b.columns(db).len()
+    if !b.apply("column", db, value: name.clone(), num: at, now: now) { return "" }
+    let _ = b.apply("kind", db, value: kind.clone(), num: at, now: now)
+    let columns = b.columns(db)
+    if at >= columns.len() { return "" }
+    let key = columns[at].key.clone()
+    if !beside.is_empty() { b.move_property(db, key, beside, after) }
+    key
+}
+
+/// Moves column `key` before or after `target` in the view.
+pub fn Book.move_property(mut b: Book, db: u64, key: str, target: str, after: bool) {
+    if key == target { return }
+    let (i, v) = b.open_view(db) ?? return
+    let order: Vec<str> = []
+    for p in props_of(b.pages[i], b.pages[i].views[v]) {
+        if p.key == key { continue }
+        if p.key == target && after { order.push(p.key.clone()) }
+        if p.key == target { order.push(key.clone()) }
+        if !(p.key == target && after) { order.push(p.key.clone()) }
+    }
+    b.pages[i].views[v].order = move order
+}
+
+/// Makes a row that the view will show: it takes what the filters ask for and, made in a group, its value.
+pub fn Book.new_row(mut b: Book, db: u64, group: Option<str>, now: u64) -> Option<u64> {
+    let sheet = b.sheet(db, "") ?? return .None
+    let preset: Vec<(str, str)> = []
+    for f in sheet.filters {
+        if f.op == "is" && !f.value.is_empty() { preset.push((f.key.clone(), f.value.clone())) }
+        if f.op == "checked" { preset.push((f.key.clone(), "true")) }
+    }
+    if group is .Some(value) && !sheet.group.is_empty() { preset.push((sheet.group.clone(), value.clone())) }
+    let stages = b.stages(db)
+    let stage: u64 = 0
+    for (key, value) in preset { if key == "status" { stage = stages.find_index({ s => s == value }) ?? 0 } }
+    let id = b.next_id()
+    if !b.apply("create", db, num: stage, now: now) { return .None }
+    for (key, value) in preset {
+        if key != "status" && !value.is_empty() { let _ = b.set_value(db, id, key, value, now) }
+    }
+    .Some(id)
+}

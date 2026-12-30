@@ -1,0 +1,133 @@
+namespace surkh
+
+priv fn rail_state(move book: core.Book) -> State {
+    let adv = rich.Advances.new() { _face, _letter => 0.55 }
+    State.new(move book, Type { kit: draw.Kit { adv: move adv, look: theme.Theme.dark() }, rise: [0.36 for _ in 0..rich.FACES] }, 1180.0, 780.0)
+}
+
+priv fn rail_send(mut s: State, move msg: RailMsg) { let _ = update(mut s, .Rail { msg: move msg }, ui.Cmds.new<Msg>()) }
+
+priv fn rail_book(source: str) -> core.Book { parse_book(source) ?? core.Book.empty() }
+
+priv fn rail_tree(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.rail.side { if line is .Page { label, depth, fav, .. } && !fav { out.push("$depth $label") } }
+    out
+}
+
+test "to-dos are read from lists, not from code" {
+    let found = tasks_in("- [ ] One **bold** [link](#2)\n  2. [x] Two\n```\n- [ ] not a task\n```\n- [ ]\n-[ ] neither\n[ ] nor this")
+    assert found == [Task { line: 0, done: false, text: "One bold link" }, Task { line: 1, done: true, text: "Two" }]
+    assert tick_at("a\n- [x] b", 1) == .Some((5, true))
+    assert tick_at("a", 0) is .None && tick_at("a", 7) is .None
+}
+
+test "an excerpt is the matching line in plain words" {
+    assert excerpt("## Food walk\n- [ ] Start in **Kuromon** Market", "kuromon") == .Some("Start in Kuromon Market")
+    assert excerpt("## Food walk", "walk") == .Some("Food walk")
+    assert excerpt("nothing here", "walk") is .None
+}
+
+test "the greeting follows the local hour" {
+    assert greeting(3_600_000 * 4, 5 * 3600, "Sam") == "Good morning, Sam"
+    assert greeting(3_600_000 * 13, 0, "") == "Good afternoon"
+    assert greeting(3_600_000 * 22, 0, "Sam") == "Good evening, Sam"
+}
+
+test "titles that match come first, then pages whose text does" {
+    let s = rail_state(sample_book())
+    rail_send(mut s, .Find)
+    assert s.rail.palette.open && s.rail.palette.hits.len() > 6
+    rail_send(mut s, .Query { text: "skrdu" })
+    assert s.rail.palette.hits[0].label == "Skardu" && s.rail.palette.hits[0].path == "Travel / Pakistan trip"
+    rail_send(mut s, .Query { text: "jeep" })
+    assert s.rail.palette.hits[0].label == "Skardu" && s.rail.palette.hits[0].excerpt == "Hire a jeep for Shigar"
+    rail_send(mut s, .Query { text: "Hamid" })
+    assert s.rail.palette.hits[0].excerpt == "Author: Mohsin Hamid"
+    rail_send(mut s, .Enter)
+    assert !s.rail.palette.open && s.book.title(s.book.current) == "Moth Smoke"
+}
+
+test "a tick in Tasks changes the page's text and can be undone there" {
+    let s = rail_state(sample_book())
+    s.go(11)
+    let _ = update(mut s, .Show { screen: .Tasks }, ui.Cmds.new<Msg>())
+    assert s.rail.open_count == 6 && s.rail.done_count == 1
+    rail_send(mut s, .Tick { id: 11, intro: false, line: 1 })
+    assert s.book.body(11).starts_with("## This week\n- [x] Plan the northern trip")
+    assert s.rail.open_count == 5 && s.rail.lines.any() { l => l is .Todo { id, done, .. } && id == 11 && done }
+    s.go(11)
+    let i = s.open_draft() ?? 0
+    s.drafts[i].undo()
+    assert s.drafts[i].doc.to_str().starts_with("## This week\n- [ ] Plan the northern trip")
+}
+
+test "moves make no cycle, and Trash gives pages back" {
+    let s = rail_state(rail_book("{\"pages\":[{\"id\":1,\"title\":\"A\"},{\"id\":2,\"parent\":1,\"title\":\"B\"},{\"id\":3,\"title\":\"C\"}]}"))
+    rail_send(mut s, .MoveTo { id: 1, to: 2 })
+    assert s.book.parent(1) == 0
+    rail_send(mut s, .MoveTo { id: 3, to: 2 })
+    assert s.book.parent(3) == 2 && rail_tree(s) == ["0 A", "1 B", "2 C"]
+    rail_send(mut s, .Delete { id: 2 })
+    assert rail_tree(s) == ["0 A"]
+    let _ = update(mut s, .Show { screen: .Trash }, ui.Cmds.new<Msg>())
+    assert s.rail.lines.len() == 2
+    rail_send(mut s, .Restore { id: 2 })
+    assert s.book.current == 2 && rail_tree(s) == ["0 A", "1 B", "2 C"]
+    rail_send(mut s, .Delete { id: 2 })
+    rail_send(mut s, .AskPurge { id: 2 })
+    rail_send(mut s, .Purge)
+    assert s.book.trashed().is_empty() && !s.book.has(3)
+}
+
+/// 2,000 pages, a tenth of them holding the others, each with a few lines of text.
+priv fn rail_big_book() -> core.Book {
+    let pages: Vec<str> = []
+    for i in 1..=2000u64 {
+        let parent = if i <= 200 { 0 } else { i % 200 + 1 }
+        pages.push("{\"id\":$i,\"parent\":$parent,\"title\":\"Page number $i\",\"body\":\"## Notes\\nSome words about travel and reading, line $i.\\n- [ ] A thing to do\\nMore text so that there is something to search through.\"}")
+    }
+    rail_book("{\"pages\":[${std.text.join(pages, ",")}]}")
+}
+
+test "2,000 pages can be searched and listed" {
+    let s = rail_state(rail_big_book())
+    rail_send(mut s, .Find)
+    rail_send(mut s, .Query { text: "line 1999" })
+    assert s.rail.palette.hits[0].excerpt.contains("line 1999.")
+    rail_send(mut s, .Query { text: "number 7" })
+    assert s.rail.palette.hits.len() == 40
+    let _ = update(mut s, .Show { screen: .Tasks }, ui.Cmds.new<Msg>())
+    assert s.rail.open_count == 2000
+}
+
+priv fn row_middle(s: State, id: u64) -> f32 {
+    let i = s.rail.side.find_index() { l => l is .Page { id: other, fav, .. } && other == id && !fav } ?? 0
+    TREE_TOP + s.rail.tree.tops[i] + 17.0
+}
+
+/// A press at a point, let go at height `to`. A hand never holds the mouse quite still.
+priv fn press_row(mut s: State, mut w: ui.Scene<Msg>, x: f32, y: f32, to: f32) {
+    w.input_with(mut s, .Move { x, y }, draw, update)
+    w.input_with(mut s, .Down { x, y }, draw, update)
+    w.input_with(mut s, .Move { x: x + 1.0, y: to }, draw, update)
+    w.input_with(mut s, .Up { x: x + 1.0, y: to }, draw, update)
+}
+
+test "a click in the tree opens the page, its arrow only unfolds it, and a drag moves it" {
+    let s = rail_state(sample_book())
+    let w = ui.Scene.new<Msg>(1180.0, 780.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let ideas = row_middle(s, 15)
+    press_row(mut s, mut w, 100.0, ideas, ideas)
+    assert s.book.current == 15
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let list = row_middle(s, 8)
+    press_row(mut s, mut w, EDGE + 16.0, list, list)
+    assert s.book.current == 15 && s.rail.side.any({ l => l is .Page { id: 9, .. } })
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let (from, to) = (row_middle(s, 11), row_middle(s, 7))
+    press_row(mut s, mut w, 100.0, from, to)
+    assert s.book.current == 15 && s.book.parent(11) == 7
+}

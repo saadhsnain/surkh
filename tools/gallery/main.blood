@@ -1,0 +1,199 @@
+/// `bin/gallery <fonts folder> <out folder>` writes `gallery.png` and `dialog.png`. It never opens a window.
+namespace gallery
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Noop
+    Typed
+}
+
+@derive(Copy)
+pub struct Shot { dialog: bool }
+
+priv fn typed(move _text: str) -> Msg { .Typed }
+
+priv fn c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn look(dark: bool) -> kit.Look {
+    if dark {
+        kit.Look {
+            paper: c(0x202021), panel: c(0x19191a), surface: c(0x2b2b2d), ink: c(0xebe9e7), soft: c(0xd0cecd), muted: c(0xa6a3a1)
+            line: c(0x3a393b), hover: ui.Color.from_rgb(0xffffff, 0.05), accent: c(0xcc2937), on_accent: c(0xffffff)
+            light: c(0x49292e), shadow: ui.Color.from_rgb(0x000000, 0.34), body: 16, bold: 17, code: 18, dark: true
+        }
+    } else {
+        kit.Look {
+            paper: c(0xffffff), panel: c(0xf8f8f7), surface: c(0xffffff), ink: c(0x292828), soft: c(0x545251), muted: c(0x767372)
+            line: c(0xeae8e7), hover: ui.Color.from_rgb(0x171110, 0.047), accent: c(0xd62b36), on_accent: c(0xffffff)
+            light: c(0xfbe5e6), shadow: ui.Color.from_rgb(0x291411, 0.13), body: 16, bold: 17, code: 18, dark: false
+        }
+    }
+}
+
+const HALF: f32 = 640.0
+const HIGH: f32 = 1340.0
+const WINDOW: ui.Size = ui.Size { w: 1280.0, h: 1340.0 }
+
+priv fn menu_items() -> Vec<kit.Item<Msg>> {
+    let rename = kit.item("Rename", Msg.Noop)
+    rename.icon = .Some(.Pencil)
+    rename.hint = "⌘⇧R"
+    let copy = kit.item("Duplicate", Msg.Noop)
+    copy.icon = .Some(.Copy)
+    copy.hint = "⌘D"
+    let wide = kit.item("Full width", Msg.Noop)
+    wide.icon = .Some(.Maximize2)
+    wide.checked = true
+    let move_to = kit.item("Move to a page with a very long name that cannot fit", Msg.Noop)
+    move_to.icon = .Some(.FolderInput)
+    let undo = kit.item("Undo", Msg.Noop)
+    undo.icon = .Some(.RotateCcw)
+    undo.disabled = true
+    let green = kit.item("Green", Msg.Noop)
+    green.swatch = .Some(kit.tint("green", false).dot)
+    let delete = kit.item("Move to Trash", Msg.Noop)
+    delete.icon = .Some(.Trash2)
+    delete.danger = true
+    [kit.heading("Page"), rename, copy, wide, move_to, undo, green, kit.separator(), delete]
+}
+
+priv fn draw_half(dark: bool, x: f32, mut v: ui.View<Msg>) {
+    let k = look(dark)
+    let ground = v.style(ui.Style { bg: .Some(k.paper) })
+    v.zstack_box(ui.Box { w: .Fixed(x + HALF), h: .Fixed(HIGH), pad: ui.Insets { left: x } }) { mut v =>
+        v.stack(if dark { "dark" } else { "light" }, ui.Box { w: .Fixed(HALF), h: .Fixed(HIGH), style: ground }) { mut v =>
+            draw_marks(k, mut v)
+            draw_icons(k, mut v)
+            draw_controls(k, mut v)
+        }
+    }
+}
+
+/// Where a block of nodes goes, from the corner of its half.
+priv fn at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.stack("in", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => body(mut v) }
+    }
+}
+
+priv fn draw_marks(k: kit.Look, mut v: ui.View<Msg>) {
+    kit.label(mut v, if k.dark { "Dark" } else { "Light" }, 20.0, 8.0, 200.0, 24.0, 15.0, k.ink, k.bold, .Left)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 16.0, y: 368.0, w: 250.0, h: 500.0 }, fill: k.panel, radius: 8.0 })
+    let x: f32 = 20.0
+    for i in 0..10u64 {
+        let name = if i == 0 { "default" } else { kit.TINTS[i - 1] }
+        if i == 4 || i == 8 { x = 20.0 }
+        let row: f32 = (i / 4).to_f32() * 27.0
+        x += kit.pill(mut v, 284.0 + x - 20.0, 534.0 + row, name, name, k) + 8.0
+    }
+    x = 284.0
+    for name in ["gray", "orange", "green", "blue", "pink"] { x += kit.tag(mut v, x, 616.0, name, name, k) + 8.0 }
+    x = 284.0
+    x += kit.keycap(mut v, x, 650.0, "⌘ K", k) + 8.0
+    x += kit.keycap(mut v, x, 650.0, "esc", k) + 8.0
+    let _ = kit.keycap(mut v, x, 650.0, "/", k)
+    kit.avatar(mut v, 420.0, 646.0, 26.0, "My workspace", k)
+    kit.label(mut v, "My workspace", 454.0, 646.0, 170.0, 26.0, 13.5, k.soft, k.body, .Left)
+    kit.divider(mut v, 284.0, 684.0, 330.0, k)
+    kit.label(mut v, "A line that is far too long for its box ends in dots", 284.0, 694.0, 220.0, 24.0, 13.5, k.ink, k.body, .Left)
+    kit.label(mut v, "Centred 14", 284.0, 722.0, 110.0, 24.0, 14.0, k.ink, k.body, .Center)
+    kit.label(mut v, "Right 13", 404.0, 722.0, 110.0, 24.0, 13.0, k.muted, k.body, .Right)
+    let w = std.f32.ceil(kit.text_width(mut v, "Measured", 13.0, k.bold))
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 524.0, y: 722.0, w, h: 24.0 }, fill: k.light })
+    kit.label(mut v, "Measured", 524.0, 722.0, w + 1.0, 24.0, 13.0, k.ink, k.bold, .Left)
+}
+
+priv fn draw_icons(k: kit.Look, mut v: ui.View<Msg>) {
+    for i in 0..kit.ICONS.len() {
+        let x = 20.0 + (i % 16).to_f32() * 38.0
+        let y = 40.0 + (i / 16).to_f32() * 34.0
+        kit.icon(mut v, kit.ICONS[i], x, y, if i / 16 < 5 { 20.0 } else { 16.0 }, k.soft, kit.STROKE)
+    }
+    let big = [kit.Icon.House, .Phone, .Star, .StarFilled, .Search, .Link, .Moon, .CircleDashed, .SquarePen]
+    for i in 0..big.len() { kit.icon(mut v, big[i], 20.0 + i.to_f32() * 68.0, 262.0, 56.0, k.ink, kit.STROKE) }
+}
+
+priv fn draw_controls(k: kit.Look, mut v: ui.View<Msg>) {
+    at(mut v, "buttons", 20.0, 328.0, 600.0, 32.0) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+            kit.icon_button(mut v, "a", .PanelLeftClose, "Close sidebar", 28.0, k.muted, k, Msg.Noop)
+            kit.icon_button(mut v, "b", .SquarePen, "New page", 28.0, k.muted, k, Msg.Noop)
+            kit.icon_button(mut v, "c", .StarFilled, "Favorite", 28.0, k.accent, k, Msg.Noop)
+            kit.icon_button(mut v, "d", .Ellipsis, "More", 28.0, k.soft, k, Msg.Noop)
+            kit.text_button(mut v, "e", .Some(.Upload), "Export", k, Msg.Noop)
+            kit.text_button(mut v, "f", .None, "Add icon", k, Msg.Noop)
+            kit.outline_button(mut v, "g", .None, "Cancel", k, Msg.Noop)
+            kit.primary_button(mut v, "h", .Some(.Plus), "New", k, Msg.Noop)
+            v.stack("check", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => kit.checkbox(mut v, "on", true, "Done", k, Msg.Noop) }
+            v.stack("check2", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => kit.checkbox(mut v, "off", false, "Done", k, Msg.Noop) }
+        }
+    }
+    at(mut v, "rows", 24.0, 376.0, 234.0, 200.0) { mut v =>
+        v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+            for (i, text, mark, selected) in [(0u64, "Search", kit.Icon.Search, false), (1u64, "Home", .House, false), (2u64, "Pakistan trip", .FileText, true), (3u64, "Trash", .Trash2, false)] {
+                kit.row(mut v, "r$i", text, 32.0, selected, k, Msg.Noop) { mut v =>
+                    kit.label(mut v, text, 36.0, 0.0, 190.0, 32.0, 14.0, if selected { kit.accent_ink(k) } else { k.soft }, k.body, .Left)
+                    kit.icon(mut v, mark, 10.0, 8.0, 16.0, if selected { kit.accent_ink(k) } else { k.soft }, kit.STROKE)
+                }
+            }
+        }
+    }
+    at(mut v, "fields", 24.0, 520.0, 234.0, 80.0) { mut v =>
+        v.col("list", ui.Box { gap: 8.0 }) { mut v =>
+            kit.field(mut v, "empty", "Search pages…", "", .Fill, 32.0, true, k, kit.FieldKeys {}, typed)
+            kit.field(mut v, "full", "Name", "Itinerary", .Fill, 32.0, true, k, kit.FieldKeys {}, typed)
+        }
+    }
+}
+
+priv fn draw_menus(mut v: ui.View<Msg>) {
+    for dark in [false, true] {
+        let k = look(dark)
+        let x: f32 = if dark { HALF } else { 0.0 }
+        let filter: kit.Filter<Msg> = kit.Filter { value: "", placeholder: "Search actions…", typed: typed, up: .Noop, down: .Noop, enter: .Noop }
+        kit.menu(mut v, if dark { "menu-dark" } else { "menu-light" }, ui.Rect { x: x + 20.0, y: 880.0, w: 30.0, h: 0.0 }, 264.0, WINDOW, k, menu_items(), .Some(2u64), .Some(filter), Msg.Noop)
+    }
+}
+
+priv fn draw(s: Shot, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        draw_half(false, 0.0, mut v)
+        draw_half(true, HALF, mut v)
+        if s.dialog {
+            kit.confirm(mut v, "Delete this page?", "The page and everything inside it will be deleted for good. This cannot be undone.", "Delete", true, WINDOW, look(true), Msg.Noop, Msg.Noop)
+            kit.toast(mut v, "Copied as Markdown", WINDOW, look(true))
+        } else {
+            draw_menus(mut v)
+        }
+    }
+}
+
+priv fn take(fonts: str, path: str, dialog: bool) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.open(WINDOW.w, WINDOW.h, "Gallery", .Light, .Headless { scale: .Retina2x })
+    if !sh.is_open() { return false }
+    defer sh.close()
+    let files = ["SurkhSans-Regular.ttf", "SurkhSans-SemiBold.ttf", "JetBrainsMono-Regular.ttf"]
+    for i in 0..3u64 {
+        if !sh.font(16 + i.to_u8(), "$fonts/${files[i]}", 0u8) { return false }
+    }
+    let s = Shot { dialog }
+    let scene = ui.Scene.new<Msg>(WINDOW.w, WINDOW.h)
+    scene.prefer(.Instant)
+    // Twice: the first frame asks for the widths of text.
+    let _ = scene.step_host_with(s, mut sh, draw)
+    scene.invalidate()
+    let kind = scene.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    sh.screenshot(path)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let fonts = args[0].clone()
+        let out = args[1].clone()
+        let ok = take(fonts, "$out/gallery.png", false) && take(fonts, "$out/dialog.png", true)
+        if ok { 0 } else { 1 }
+    }
+}

@@ -1,0 +1,314 @@
+/// Drawing the sidebar and the menus that come out of it.
+namespace surkh
+
+const ROW: f32 = 34.0
+/// The window's own three buttons stand above the name.
+const BUTTONS: f32 = 22.0
+/// Where the scrolling part of the sidebar begins.
+pub const TREE_TOP: f32 = 166.0 + BUTTONS
+const EDGE: f32 = 11.0
+/// The height of a section's name when it stays at the top of the scrolled tree.
+pub const PINNED: f32 = 28.0
+/// How far a press has to travel to be a drag.
+const PULL: f32 = 6.0
+
+fn text(mut v: ui.View<Msg>, words: str, x: f32, y: f32, w: f32, h: f32, size: f32, color: ui.Color, face: rich.Face) {
+    kit.label(mut v, words, x, y, w, h, size, color, slot(face), .Left)
+}
+
+/// A page's own sign, or the drawn page where it has none. Call it after the marks of its group.
+pub fn draw_page_icon(mut v: ui.View<Msg>, glyph: str, x: f32, y: f32, side: f32, ink: ui.Color) {
+    if glyph.is_empty() { kit.icon(mut v, .FileText, x, y, side, ink, kit.STROKE) }
+    else { kit.label(mut v, glyph, x - 1.0, y - 3.0, side + 8.0, side + 6.0, side - 1.0, ink, slot(.Body), .Left) }
+}
+
+priv fn draw_mark(s: State, mut v: ui.View<Msg>, x: f32, y: f32) {
+    if s.pics.items.get_view(s.mark_path()) is .Some(.Ready { id, .. }) {
+        v.stack("mark", ui.Box { w: .Fixed(x + 30.0), h: .Fixed(y + 30.0), pad: ui.Insets { left: x, top: y } }) { mut v =>
+            v.image_styled("picture", ui.Size { w: 30.0, h: 30.0 }, id, v.style(ui.Style {}))
+        }
+    }
+}
+
+/// A line of the fixed part: an icon, a word, and keys at the right.
+priv fn draw_item(mut v: ui.View<Msg>, key: str, which: kit.Icon, name: str, keys: str, on: bool, w: f32, look: theme.Theme, move msg: Msg) {
+    let c = look.color
+    let style = v.style(ui.Style { radius: 6.0, bg: if on { .Some(rgb(c.light)) } else { .None }, hover_bg: .Some(if on { rgb(c.light) } else { hover_tint(look) }) })
+    v.stack(key, ui.Box { h: .Fixed(ROW), style }) { mut v =>
+        let ink = rgb(if on { c.active } else { c.soft })
+        text(mut v, name, 36.0, 0.0, w - 80.0, ROW, 14.0, ink, if on { .Bold } else { .Body })
+        if !keys.is_empty() {
+            let kw = std.num.max(kit.text_width(mut v, keys, 11.0, slot(.Body)).ceil() + 12.0, 20.0)
+            let _ = kit.keycap(mut v, w - kw - 9.0, 7.5, keys, kit_look(look))
+        }
+        kit.icon(mut v, which, 10.0, 9.0, 16.0, rgb(if on { c.active } else { c.subtle }), kit.STROKE)
+    }
+    v.on_click(move msg)
+    v.describe(0u8, name)
+}
+
+/// A button placed at a spot of a stack.
+priv fn spot_button(mut v: ui.View<Msg>, key: str, which: kit.Icon, name: str, x: f32, y: f32, side: f32, look: theme.Theme, move msg: Msg) {
+    let at = ui.Rect { x, y, w: side, h: side }
+    v.stack(key, around(at)) { mut v =>
+        v.stack("on", within(at, ui.StyleId.none())) { mut v => kit.icon_button(mut v, "b", which, name, side, rgb(look.color.muted), kit_look(look), move msg) }
+    }
+}
+
+/// The page that a drag at `y` of the window would go into.
+priv fn drop_place(s: State, y: f32) -> Option<u64> {
+    if y < TREE_TOP || y >= TREE_TOP + tree_view(s.height) { return .None }
+    let at = s.rail.tree.line_at(y - TREE_TOP + s.rail.tree.offset(tree_view(s.height))) ?? return .None
+    let line = s.rail.side.get_view(at) ?? return .None
+    match line {
+        .Page { id, fav, .. } => if fav { .None } else { .Some(id) }
+        .Heading { add, .. } => if add { .Some(0) } else { .None }
+        .Add => .Some(0)
+    }
+}
+
+priv fn draw_line(s: State, at: u64, w: f32, mut v: ui.View<Msg>) {
+    let look = s.look
+    let c = look.color
+    let line = s.rail.side.get_view(at) ?? return
+    let top = TREE_TOP + s.rail.tree.tops[at] - s.rail.tree.offset(tree_view(s.height))
+    match line {
+        .Heading { text: word, add } => {
+            v.stack("h$word", ui.Box { h: .Fixed(49.0) }) { mut v =>
+                text(mut v, word, 10.0, 22.0, w - 40.0, 20.0, 12.0, rgb(c.muted), .Bold)
+                if add { spot_button(mut v, "add", .Plus, "Add page", w - 27.0, 21.0, 22.0, look, .Rail { msg: .New { parent: 0 } }) }
+            }
+        }
+        .Add => {
+            v.col("new", ui.Box { h: .Fixed(35.0), pad: ui.Insets { bottom: 1.0 } }) { mut v =>
+                let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(look)) })
+                v.stack("on", ui.Box { h: .Fixed(ROW), style }) { mut v =>
+                    text(mut v, "New page", 36.0, 0.0, w - 46.0, ROW, 14.0, rgb(c.muted), .Body)
+                    kit.icon(mut v, .Plus, 10.0, 9.0, 16.0, rgb(c.muted), kit.STROKE)
+                }
+                v.on_click(.Rail { msg: .New { parent: 0 } })
+            }
+        }
+        .Page { id, label, glyph, depth, fav, expandable, open } => {
+            let here = s.screen == .Page && s.book.current == id
+            // A favorite is marked where it is pinned, not in the tree as well.
+            let on = here && (fav || !s.rail.side.any() { l => l is .Page { id: other, fav: pinned, .. } && other == id && pinned })
+            let key: u64 = if fav { id * 2 } else { id * 2 + 1 }
+            let menu = if s.rail.popup is .Actions { id: open_id, .. } { open_id == id && !fav } else { false }
+            let pointed = s.rail.hover == key || menu
+            let target = !fav && s.rail.drag is .Some((dragged, over)) && over == .Some(id) && dragged != id
+            let indent = std.num.min(depth, 8u64).to_f32() * 17.0
+            v.stack("p$key", ui.Box { h: .Fixed(35.0) }) { mut v =>
+                if on || pointed || target {
+                    let fill = if on { rgb(c.light) } else { hover_tint(look) }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: ROW }, fill, radius: 6.0, border_w: if target { 1.0 } else { 0.0 }, border_color: rgb(c.button) })
+                }
+                let ink = rgb(if on { c.active } else { c.soft })
+                let x = indent + if expandable { 29.0 } else { 10.0 }
+                let tools: f32 = if pointed { if fav { 26.0 } else { 50.0 } } else { 4.0 }
+                text(mut v, label, x + 26.0, 0.0, std.num.max(w - x - 26.0 - tools, 1.0), ROW, 14.0, ink, if on { .Bold } else { .Body })
+                draw_page_icon(mut v, glyph, x, 9.0, 16.0, rgb(if on { c.active } else { c.subtle }))
+                if expandable {
+                    spot_button(mut v, "open", if open { .ChevronDown } else { .ChevronRight }, if open { "Collapse" } else { "Expand" }, indent + 6.0, 6.5, 21.0, look, .Rail { msg: .Toggle { id } })
+                }
+                if pointed {
+                    let right = w - if fav { 26.0 } else { 49.0 }
+                    spot_button(mut v, "more", .Ellipsis, "Page actions", right, 6.0, 22.0, look, .Rail { msg: .Actions { id, x: EDGE + right, y: top + 28.0 } })
+                    if !fav { spot_button(mut v, "add", .Plus, "Add subpage", right + 23.0, 6.0, 22.0, look, .Rail { msg: .New { parent: id } }) }
+                }
+            }
+            v.on_click(.Go { id })
+            v.describe(0u8, label)
+            v.on_input() { move e =>
+                if is_menu_click(e) {
+                    let (x, y) = window_point(e)
+                    return .Send(.Rail { msg: .Actions { id, x, y } })
+                }
+                match e.kind {
+                    .Move => if s.rail.hover == key { .Pass } else { .Send(.Rail { msg: .Hover { key } }) }
+                    .Leave => .Send(.Rail { msg: .Unhover { key } })
+                    _ => .Pass
+                }
+            }
+            if !fav {
+                v.on_drag() { d =>
+                    let far = std.f32.abs(d.x - d.start_x) + std.f32.abs(d.y - d.start_y) > PULL
+                    match d.kind {
+                        .Move => {
+                            if !far && s.rail.drag is .None { return .None }
+                            let over = drop_place(s, d.y)
+                            if s.rail.drag == .Some((id, over)) { .None } else { .Some(.Rail { msg: .Drag { id, over } }) }
+                        }
+                        // A row that can be dragged gets no click of its own: a press that stayed put is one.
+                        .End => .Some(if s.rail.drag is .Some(_) { .Rail { msg: .Drop } } else { .Go { id } })
+                        .Cancel => .Some(.Rail { msg: .DragEnd })
+                        .Start => .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The section whose name has scrolled out of sight while its pages have not: it stays on top of them.
+pub fn pinned_section(s: State) -> Option<(str, bool)> {
+    let off = s.rail.tree.offset(tree_view(s.height))
+    let found: Option<(str, bool)> = .None
+    for i in 0..s.rail.side.len() {
+        let line = s.rail.side.get_view(i) ?? break
+        let .Heading { text: word, add } = line else { continue }
+        // The name stands 22 down its line, and is cut from there on.
+        let cut = s.rail.tree.tops[i] + 22.0 - 5.0
+        if off > cut { found = .Some((word.clone(), add)) }
+        // The next name is coming up: it takes the place.
+        else if found is .Some(_) && s.rail.tree.tops[i] - off < PINNED { found = .None }
+    }
+    found
+}
+
+pub fn draw_rail(s: State, mut v: ui.View<Msg>) {
+    let look = s.look
+    let c = look.color
+    let full = s.side_width()
+    let w = full - 2.0 * EDGE - 1.0
+    let ground = v.style(ui.Style { bg: .Some(rgb(c.panel)) })
+    v.col("side", ui.Box { h: .Fill, style: ground }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: full - 1.0, y: 0.0, w: 1.0, h: s.height }, fill: rgb(c.line) })
+        v.col("in", ui.Box { h: .Fill, pad: ui.Insets { left: EDGE, right: EDGE + 1.0 } }) { mut v =>
+            v.spacer("buttons", .Fill, .Fixed(BUTTONS))
+            v.stack("brand", ui.Box { h: .Fixed(62.0) }) { mut v =>
+                text(mut v, "Surkh", 44.0, 0.0, 90.0, 62.0, 19.0, rgb(c.ink), .Bold)
+                spot_button(mut v, "hide", .PanelLeftClose, "Toggle sidebar", w - 62.0, 17.0, 28.0, look, .Sidebar)
+                spot_button(mut v, "new", .SquarePen, "New page (⌘N)", w - 30.0, 17.0, 28.0, look, .Rail { msg: .New { parent: 0 } })
+                // Last, as nothing painted after a child node shows.
+                draw_mark(s, mut v, 8.0, 16.0)
+            }
+            v.col("quick", ui.Box { h: .Fixed(104.0), gap: 1.0 }) { mut v =>
+                draw_item(mut v, "search", .Search, "Search", "⌘ K", false, w, look, .Rail { msg: .Find })
+                draw_item(mut v, "home", .House, "Home", "", s.screen == .Home, w, look, .Show { screen: .Home })
+                draw_item(mut v, "tasks", .ListChecks, "Tasks", "", s.screen == .Tasks, w, look, .Show { screen: .Tasks })
+            }
+            let high = tree_view(s.height)
+            v.stack("scroll", ui.Box { h: .Fixed(high) }) { mut v =>
+                let at = s.rail.tree.shown(high)
+                v.list("tree", ui.Box { h: .Fill }, at) { mut v =>
+                    for i in at.first..at.end { draw_line(s, i, w, mut v) }
+                }
+                if pinned_section(s) is .Some(pinned) {
+                    let (word, add) = pinned
+                    let style = v.style(ui.Style { bg: .Some(rgb(c.panel)) })
+                    v.stack("pinned", ui.Box { h: .Fixed(PINNED), style }) { mut v =>
+                        text(mut v, word, 10.0, 4.0, w - 40.0, 20.0, 12.0, rgb(c.muted), .Bold)
+                        if add { spot_button(mut v, "add", .Plus, "Add page", w - 27.0, 3.0, 22.0, look, .Rail { msg: .New { parent: 0 } }) }
+                    }
+                    // What it covers is not to be pressed through it.
+                    v.on_input() { move e => match e.kind { .Down { .. } => .Take, _ => .Pass } }
+                }
+            }
+            v.on_input() { move e => match e.kind { .Wheel { dy, .. } => .Send(.Rail { msg: .ScrollTree { dy } }), _ => .Pass } }
+            v.col("bottom", ui.Box { h: .Fill, pad: ui.Insets { top: 2.0 }, gap: 8.0 }) { mut v =>
+                draw_item(mut v, "trash", .Trash2, "Trash", "", s.screen == .Trash, w, look, .Show { screen: .Trash })
+                v.col("who", ui.Box { h: .Fixed(53.0) }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 1.0 }, fill: rgb(c.line) })
+                    v.col("space", ui.Box { h: .Fill, pad: ui.Insets { top: 7.0 } }) { mut v =>
+                        let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(look)) })
+                        v.stack("on", ui.Box { h: .Fixed(38.0), style }) { mut v =>
+                            let name = if s.book.owner.is_empty() { "My workspace" } else { "${s.book.owner}’s workspace" }
+                            kit.avatar(mut v, 7.0, 6.0, 26.0, name, kit_look(look))
+                            text(mut v, name, 42.0, 0.0, w - 70.0, 38.0, 13.0, rgb(c.ink), .Bold)
+                            kit.icon(mut v, .ChevronsUpDown, w - 23.0, 11.0, 15.0, rgb(c.muted), kit.STROKE)
+                        }
+                        v.on_click(.Rail { msg: .Workspace })
+                        v.describe(0u8, "Workspace")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn checked(text: str, which: kit.Icon, on: bool, mode: u64) -> kit.Item<Msg> {
+    kit.Item { text: text.clone(), icon: .Some(which), checked: on, msg: .Some(.Rail { msg: .Appearance { mode } }) }
+}
+
+priv fn with_icon(text: str, which: kit.Icon, move msg: RailMsg) -> kit.Item<Msg> {
+    kit.Item { text: text.clone(), icon: .Some(which), msg: .Some(.Rail { msg: move msg }) }
+}
+
+priv fn draw_popup(s: State, mut v: ui.View<Msg>) {
+    let look = kit_look(s.look)
+    let window = ui.Size { w: s.width, h: s.height }
+    let close = Msg.Rail { msg: .Close }
+    match s.rail.popup {
+        .Closed => ()
+        .Actions { id, x, y, favorite, movable } => {
+            let items: Vec<kit.Item<Msg>> = []
+            items.push(with_icon("Rename", .Pencil, .Rename { id, x, y }))
+            items.push(with_icon(if favorite { "Remove from favorites" } else { "Add to favorites" }, if favorite { .StarFilled } else { .Star }, .Favorite { id }))
+            items.push(with_icon("Add subpage", .Plus, .New { parent: id }))
+            items.push(with_icon("Duplicate", .Copy, .Duplicate { id }))
+            if movable { items.push(with_icon("Move to…", .FolderInput, .AskMove { id, x, y })) }
+            items.push(with_icon("Copy link", .Link, .CopyLink { id }))
+            items.push(kit.separator())
+            let gone = with_icon("Move to Trash", .Trash2, .Delete { id })
+            gone.danger = true
+            items.push(move gone)
+            kit.menu(mut v, "actions", ui.Rect { x, y, w: 0.0, h: 0.0 }, 230.0, window, look, move items, .None, .None, move close)
+        }
+        .Move { id, x, y, query, chosen, hits } => {
+            let items: Vec<kit.Item<Msg>> = []
+            for p in hits {
+                let to = p.id
+                let words = if p.glyph.is_empty() { p.label.clone() } else { "${p.glyph}  ${p.label}" }
+                let item: kit.Item<Msg> = kit.item(words, .Rail { msg: .MoveTo { id, to } })
+                item.icon = if to == 0 { .Some(.House) } else if p.glyph.is_empty() { .Some(.FileText) } else { .None }
+                items.push(move item)
+            }
+            if hits.is_empty() { items.push(kit.Item { text: "No matching pages.", disabled: true }) }
+            let send: fn(move str) -> Msg = { move t => moved_query(move t) }
+            let filter = kit.Filter {
+                value: query.clone(), placeholder: "Move page to…", typed: send
+                up: Msg.Rail { msg: .MoveStep { down: false } }, down: Msg.Rail { msg: .MoveStep { down: true } }, enter: Msg.Rail { msg: .MoveEnter }
+            }
+            kit.menu(mut v, "move", ui.Rect { x, y, w: 0.0, h: 0.0 }, 270.0, window, look, move items, .Some(chosen), .Some(move filter), move close)
+        }
+        .Rename { id, x: _, y: _, was: _ } => {
+            // Laid over the row that was renamed.
+            let at = s.rail.side.find_index() { l => l is .Page { id: other, .. } && other == id }
+            let top = if at is .Some(i) { TREE_TOP + s.rail.tree.tops[i] - s.rail.tree.offset(tree_view(s.height)) } else { TREE_TOP }
+            let anchor = ui.Rect { x: EDGE, y: top - 6.0, w: 0.0, h: 0.0 }
+            let w = std.num.max(s.side_width() - 2.0 * EDGE, 190.0)
+            kit.popover(mut v, "rename", anchor, w, 38.0, window, look, move close) { mut v =>
+                let keys = kit.FieldKeys { enter: .Some(Msg.Rail { msg: .Close }), escape: .Some(Msg.Rail { msg: .Revert }) }
+                v.col("name", ui.Box { h: .Fill, pad: ui.Insets.all(2.0) }) { mut v =>
+                    kit.field(mut v, "text", "Untitled", s.book.title(id), .Fill, 32.0, false, look, move keys) { move t => Msg.Rail { msg: .Retitle { text: t } } }
+                }
+            }
+        }
+        .Workspace => {
+            let mode = s.book.appearance
+            let items: Vec<kit.Item<Msg>> = [
+                kit.heading("Appearance")
+                checked("System", .Monitor, mode != "light" && mode != "dark", 0)
+                checked("Light", .Sun, mode == "light", 1)
+                checked("Dark", .Moon, mode == "dark", 2)
+            ]
+            let anchor = ui.Rect { x: EDGE, y: s.height - 50.0, w: 0.0, h: 0.0 }
+            kit.menu(mut v, "workspace", anchor, 220.0, window, look, move items, .None, .None, move close)
+        }
+        .Purge { id: _, label } => {
+            kit.confirm(mut v, "Delete permanently?", "$label and all its subpages will be deleted.", "Delete", true, window, look, Msg.Rail { msg: .Purge }, move close)
+        }
+    }
+}
+
+priv fn moved_query(move text: str) -> Msg { .Rail { msg: .MoveQuery { text } } }
+
+pub fn draw_rail_over(s: State, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'k' }, cmd, .Rail { msg: .Find })
+    v.key(.Char { ch: 'n' }, cmd, .Rail { msg: .New { parent: 0 } })
+    draw_popup(s, mut v)
+    if s.rail.palette.open { draw_palette(s, mut v) }
+    if !s.rail.toast.is_empty() { kit.toast(mut v, s.rail.toast, ui.Size { w: s.width, h: s.height }, kit_look(s.look)) }
+}

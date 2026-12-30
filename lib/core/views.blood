@@ -1,0 +1,98 @@
+namespace core
+
+@derive(std.Json)
+priv struct Rule {
+    key: str = ""
+    op: str = ""
+    value: str = ""
+}
+
+@derive(std.Json)
+priv struct Order {
+    key: str = ""
+    desc: bool = false
+}
+
+@derive(std.Json)
+priv struct Total {
+    key: str = ""
+    func: str = ""
+}
+
+@derive(std.Json)
+priv struct Width {
+    key: str = ""
+    px: u64 = 0
+}
+
+// A saved way of looking at a database. Columns are named by key ("title",
+// "status" or "p<id>"), so moving or deleting a property never retargets a rule.
+@derive(std.Json)
+priv struct View {
+    id: u64 = 0
+    name: str = ""
+    layout: str = "table"
+    filters: Vec<Rule> = []
+    sorts: Vec<Order> = []
+    group: str = ""
+    order: Vec<str> = []
+    hidden: Vec<str> = []
+    wrap: Vec<str> = []
+    totals: Vec<Total> = []
+    widths: Vec<Width> = []
+    frozen: str = ""
+    plain: bool = false
+}
+
+// Gives every property a permanent id and every database a view. Older
+// workspaces have neither.
+priv fn normalise(mut pages: Vec<Page>) {
+    for p in mut pages {
+        if p.table.is_empty() { continue }
+        pad_schema(mut p)
+        for j in 0..p.schema.len() {
+            p.next_prop = std.num.max(p.next_prop, p.schema[j].id + 1)
+        }
+        for j in 0..p.schema.len() {
+            if p.schema[j].id == 0 {
+                p.schema[j].id = std.num.max(p.next_prop, 1u64)
+                p.next_prop = p.schema[j].id + 1
+            }
+        }
+        if p.views.is_empty() {
+            let layout = if p.board { "board" } else { "table" }
+            let label = if p.board { "Board" } else { "Table" }
+            p.views.push(View { id: 1, name: label, layout })
+            p.view = 1
+        }
+    }
+}
+
+priv fn set_views(mut p: Page, source: str, active: u64) -> bool {
+    let views = std.json.decode<Vec<View>>(source) ?? return false
+    if views.is_empty() { return false }
+    let ids = Map.new<u64, u64>()
+    for v in views {
+        if v.id == 0 || ids.contains(v.id) || (v.layout != "table" && v.layout != "board") { return false }
+        ids.insert(v.id, 0)
+    }
+    if !ids.contains(active) { return false }
+    p.views = move views
+    p.view = active
+    true
+}
+
+// Renamed or deleted options must not leave filters pointing at nothing.
+priv fn retarget_rules(mut p: Page, key: str, old: str, value: str) {
+    for v in 0..p.views.len() {
+        let kept: Vec<Rule> = []
+        for rule in p.views[v].filters {
+            if rule.key != key || rule.value != old {
+                kept.push(rule.clone())
+            } else if !value.is_empty() {
+                kept.push(Rule { key: rule.key.clone(), op: rule.op.clone(), value: value.clone() })
+            }
+        }
+        p.views[v].filters = move kept
+    }
+}

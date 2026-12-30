@@ -1,0 +1,76 @@
+namespace kit.controls_tests
+
+@derive(Copy, Eq, Show)
+priv enum Msg {
+    None
+    Button
+    Plain
+    Check
+    Row
+    Yes
+    No
+}
+
+@derive(Copy)
+priv struct Test { last: Msg = .None, sent: u64 = 0, ask: bool = false }
+
+priv fn look() -> kit.Look {
+    let c = ui.Color.from_rgb(0x808080, 1.0)
+    kit.Look { paper: c, panel: c, surface: c, ink: c, soft: c, muted: c, line: c, hover: c, accent: c, on_accent: c, light: c, shadow: c, body: 0, bold: 0, code: 0, dark: false }
+}
+
+priv fn draw(s: Test, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed(200.0) }) { mut v =>
+            kit.icon_button(mut v, "icon", .Plus, "New page", 30.0, look().ink, look(), Msg.Button)
+            kit.text_button(mut v, "text", .Some(.Upload), "Export", look(), Msg.Plain)
+            kit.checkbox(mut v, "check", false, "Done", look(), Msg.Check)
+            kit.row(mut v, "row", "Home", 30.0, false, look(), Msg.Row) { mut v =>
+                kit.icon(mut v, .House, 8.0, 7.0, 16.0, look().ink, kit.STROKE)
+            }
+        }
+        if s.ask { kit.confirm(mut v, "Delete?", "It is gone for good.", "Delete", true, ui.Size { w: 800.0, h: 600.0 }, look(), Msg.Yes, Msg.No) }
+    }
+}
+
+priv fn on(mut s: Test, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.last = msg
+    s.sent += 1
+    cmds
+}
+
+priv fn click(mut w: ui.Scene<Msg>, mut s: Test, x: f32, y: f32) {
+    w.input_with(mut s, .Move { x, y }, draw, on)
+    w.input_with(mut s, .Down { x, y }, draw, on)
+    w.input_with(mut s, .Up { x, y }, draw, on)
+}
+
+test "buttons, checkbox and row are pressed through the icons on them" {
+    let s = Test {}
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    click(mut w, mut s, 15.0, 15.0)
+    assert s.last == .Button
+    click(mut w, mut s, 18.0, 45.0)
+    assert s.last == .Plain
+    click(mut w, mut s, 8.0, 68.0)
+    assert s.last == .Check
+    click(mut w, mut s, 16.0, 91.0)
+    assert s.last == .Row && s.sent == 4
+}
+
+test "a dialog holds back what is under it, and Enter and Escape answer it" {
+    let s = Test { ask: true }
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    click(mut w, mut s, 15.0, 15.0)
+    assert s.last == .No && s.sent == 1
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.last == .Yes
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert s.last == .No && s.sent == 3
+}

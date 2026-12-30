@@ -1,0 +1,494 @@
+/// The database's name, view tabs and tools, and the table. Marks are painted before the child nodes that stand over
+/// them, and only what is near the visible part is painted at all.
+namespace surkh
+
+fn grid_fill(at: ui.Rect, fill: ui.Color, radius: f32, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at, fill, radius })
+}
+
+fn grid_boxed(at: ui.Rect, fill: ui.Color, border: ui.Color, radius: f32, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at, fill, radius, border_w: 1.0, border_color: border })
+}
+
+/// A stack at `at`, measured from the corner of the one it is in.
+fn grid_put(mut v: ui.View<Msg>, key: str, at: ui.Rect, style: ui.Style, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, around(at)) { mut v =>
+        let id = v.style(style)
+        v.stack("on", within(at, id)) { mut v => body(mut v) }
+    }
+}
+
+// A handler attaches to the node closed last, so what takes the pointer is a node of its own over the rest.
+
+priv fn grid_hit(mut v: ui.View<Msg>, w: f32, h: f32) { v.stack("hit", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut _v => } }
+
+/// The whole of a `w` by `h` control sends `m` when clicked.
+fn grid_click(mut v: ui.View<Msg>, w: f32, h: f32, name: str, move m: Msg) {
+    grid_hit(mut v, w, h)
+    v.on_click(move m)
+    v.describe(0u8, name)
+}
+
+/// The same for what needs to know where it is: `send` gets its place in the window.
+fn grid_press(mut v: ui.View<Msg>, w: f32, h: f32, name: str, send: |move ui.Rect| -> Msg) {
+    grid_hit(mut v, w, h)
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(send(e.rect))
+            _ => .Pass
+        }
+    }
+    v.describe(0u8, name)
+}
+
+fn grid_at(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect { x, y, w, h } }
+
+/// The tint of what is pointed at, painted as one colour over the page.
+fn grid_shade(look: theme.Theme) -> ui.Color { ui.Color.mix_srgb(rgb(look.color.paper), rgb(look.color.hover), look.color.hover_alpha) }
+
+pub fn grid_kind_icon(kind: str) -> kit.Icon {
+    match kind {
+        "title" => .Type
+        "status" => .CircleDashed
+        "number" => .Hash
+        "select" => .CircleChevronDown
+        "multi" => .List
+        "date" => .CalendarDays
+        "checkbox" => .SquareCheck
+        "url" => .Link
+        "email" => .AtSign
+        "phone" => .Phone
+        "created" => .Clock
+        "edited" => .History
+        _ => .AlignLeft
+    }
+}
+
+fn edit_field_id() -> ui.Id { kit.field_id(ui.key("root").child("gridedit").child("box"), "f") }
+fn picker_field_id() -> ui.Id { kit.field_id(ui.key("root").child("gridpop").child("box").child("free").child("field").child("on"), "q") }
+fn menu_field_id() -> ui.Id { kit.filter_id(ui.key("root"), "gridpop") }
+fn search_field_id() -> ui.Id {
+    kit.field_id(ui.key("root").child("app").child("main").child("work").child("page").child("b0").child("grid").child("on").child("search").child("on"), "q")
+}
+
+/// Drawn over the whole width of the main area, `grid_height` high. It scrolls with the text.
+pub fn draw_grid(s: State, mut v: ui.View<Msg>) {
+    if s.grid.db == 0 { return }
+    let (left, width) = s.column()
+    let places = s.grid_places()
+    draw_name(s, left, width, places, mut v)
+    draw_tabs(s, left, width, places, mut v)
+    if s.grid.searching { draw_search(s, left, width, places.search, mut v) }
+    if s.has_chips() { draw_chips(s, left, width, places.chips, mut v) }
+    let area = grid_at(left, places.area, width, std.num.max(places.total - places.area, 0.0))
+    grid_put(mut v, "area", area, ui.Style { clip_children: true }) { mut v =>
+        if s.grid.sheet.board { draw_board(s, width, mut v) } else { draw_table(s, width, mut v) }
+    }
+    // The area hears the pointer itself: what stands where is worked out from the sheet.
+    let overflows = s.most_scroll() > 0.0
+    let hover = s.grid.hover
+    let held = s.grid.press is .Some(_)
+    grid_put(mut v, "hear", area, ui.Style {}) { mut v =>
+        grid_hit(mut v, area.w, area.h)
+        v.on_input() { move e =>
+                match e.kind {
+                    .Down { button, .. } => .Send(Msg.Grid { msg: .Down { x: e.x, y: e.y, menu: button == .Right || e.mods.ctrl } })
+                    .Move => if held || s.zone_at(e.x, e.y) != hover { .Send(Msg.Grid { msg: .Move { x: e.x, y: e.y } }) } else { .Pass }
+                    .Up { .. } | .Cancel => .Send(Msg.Grid { msg: .Up { x: e.x, y: e.y } })
+                    .Leave => .Send(Msg.Grid { msg: .Out })
+                    .Wheel { dx, dy, .. } => if overflows && std.f32.abs(dx) > std.f32.abs(dy) { .Send(Msg.Grid { msg: .Sideways { dx } }) } else { .Pass }
+                    _ => .Pass
+                }
+            }
+    }
+}
+
+priv fn draw_name(s: State, left: f32, width: f32, places: GridPlaces, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let name = if s.grid.sheet.name.is_empty() { "Untitled" } else { s.grid.sheet.name.clone() }
+    let w = std.num.min(s.text_px(name, 22.0, .Bold).ceil() + 10.0, width + 4.0)
+    grid_put(mut v, "name", grid_at(left - 4.0, places.name, w, NAME_H), ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(s.look)) }) { mut v =>
+        kit.label(mut v, name, 4.0, 0.0, w - 6.0, NAME_H, 22.0, rgb(c.headline), slot(.Bold), .Left)
+        grid_press(mut v, w, NAME_H, "Rename database") { move _r => Msg.Grid { msg: .EditName } }
+    }
+}
+
+const TOOL: f32 = 28.0
+const NEW_W: f32 = 72.0
+
+priv fn grid_tool(s: State, key: str, which: kit.Icon, name: str, x: f32, y: f32, on: bool, mut v: ui.View<Msg>, send: |move ui.Rect| -> Msg) {
+    let look = s.look
+    grid_put(mut v, key, grid_at(x, y, TOOL, TOOL), ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(look)) }) { mut v =>
+        kit.icon(mut v, which, 6.0, 6.0, 16.0, rgb(if on { look.color.red } else { look.color.muted }), kit.STROKE)
+        grid_press(mut v, TOOL, TOOL, name, send)
+    }
+}
+
+priv fn draw_tabs(s: State, left: f32, width: f32, places: GridPlaces, mut v: ui.View<Msg>) {
+    let look = s.look
+    let c = look.color
+    let y = places.tabs
+    let new_x = left + width - NEW_W
+    let tools_x = new_x - 8.0 - 4.0 * 32.0
+    let n = s.grid.sheet.views.len()
+    let room = std.num.max(tools_x - left - 36.0, 40.0)
+    let widths = [s.text_px(t.name, 13.5, .Bold).ceil() + 38.0 for t in s.grid.sheet.views]
+    let sum: f32 = 0.0
+    for w in widths { sum += w + 3.0 }
+    // Too many views for the row: the tabs share it.
+    let most = if sum > room { std.num.max(room / n.to_f32() - 3.0, 34.0) } else { 10000.0 }
+    grid_put(mut v, "rule", grid_at(left, y + TABS_H - 1.0, width, 1.0), ui.Style {}) { mut v => grid_fill(grid_at(0.0, 0.0, width, 1.0), rgb(c.line), 0.0, mut v) }
+    let x = left
+    for i in 0..n {
+        let t = s.grid.sheet.views[i].clone()
+        let w = std.num.min(widths[i], most)
+        if x + w > tools_x - 34.0 && t.id != s.grid.sheet.view { continue }
+        let on = t.id == s.grid.sheet.view
+        let ink = rgb(if on { c.red } else { c.muted })
+        let id = t.id
+        grid_put(mut v, "tab$id", grid_at(x, y + 9.0, w, 30.0), ui.Style { radius: 6.0, hover_bg: .Some(hover_tint(look)) }) { mut v =>
+            kit.label(mut v, t.name, 31.0, 0.0, w - 34.0, 30.0, 13.5, ink, slot(if on { .Bold } else { .Body }), .Left)
+            kit.icon(mut v, if t.board { .Columns3 } else { .Table2 }, 10.0, 7.0, 15.0, ink, kit.STROKE)
+            grid_hit(mut v, w, 30.0)
+            v.on_input() { move e =>
+                match e.kind {
+                    .Down { button, .. } => {
+                        let menu = button == .Right || e.mods.ctrl
+                        // The tab in use opens the view's settings; its menu is on a right or Control click.
+                        if menu && on { .Send(Msg.Grid { msg: .Show { pop: .ViewMenu, at: e.rect } }) }
+                        else if on { .Send(Msg.Grid { msg: .Panel { side: .Root } }) }
+                        else { .Send(Msg.Grid { msg: .Do { act: .UseView { id } } }) }
+                    }
+                    _ => .Pass
+                }
+            }
+            v.describe(0u8, t.name)
+        }
+        if on { grid_put(mut v, "under", grid_at(x, y + TABS_H - 2.0, w, 2.0), ui.Style {}) { mut v => grid_fill(grid_at(0.0, 0.0, w, 2.0), rgb(c.button), 0.0, mut v) } }
+        x += w + 3.0
+    }
+    grid_tool(s, "addview", .Plus, "Add view", x, y + 10.0, false, mut v) { move r => Msg.Grid { msg: .Show { pop: .AddView, at: r } } }
+    let ty = y + 10.0
+    grid_tool(s, "filter", .ListFilter, "Filter", tools_x, ty, !s.grid.sheet.filters.is_empty(), mut v) { move _r => Msg.Grid { msg: .Panel { side: .Filter } } }
+    grid_tool(s, "sort", .ArrowUpDown, "Sort", tools_x + 32.0, ty, !s.grid.sheet.sorts.is_empty(), mut v) { move _r => Msg.Grid { msg: .Panel { side: .Sort } } }
+    grid_tool(s, "find", .Search, "Search database", tools_x + 64.0, ty, s.grid.searching, mut v) { move _r => Msg.Grid { msg: .Search } }
+    grid_tool(s, "settings", .SlidersHorizontal, "View settings", tools_x + 96.0, ty, false, mut v) { move _r => Msg.Grid { msg: .Panel { side: .Root } } }
+    grid_put(mut v, "new", grid_at(new_x, y + 9.0, NEW_W, 30.0), ui.Style {}) { mut v =>
+        kit.primary_button(mut v, "new", .Some(.Plus), "New", kit_look(look), Msg.Grid { msg: .NewRow { group: .None } })
+    }
+}
+
+priv fn draw_search(s: State, left: f32, width: f32, y: f32, mut v: ui.View<Msg>) {
+    grid_put(mut v, "search", grid_at(left, y + 10.0, width, 32.0), ui.Style {}) { mut v =>
+        kit.field(mut v, "q", "Type to search…", s.grid.term, .Fill, 32.0, true, kit_look(s.look), kit.FieldKeys { escape: .Some(Msg.Grid { msg: .Search }) }) { move text => Msg.Grid { msg: .Typed { text } } }
+    }
+}
+
+/// What a filter says, as `Dates is before 2026-04-01`.
+priv fn grid_chip_words(s: State, f: core.Filter) -> str {
+    let p = s.prop(f.key) ?? return ""
+    let words = f.op.clone()
+    for (op, w) in core.operators(p.kind) { if op == f.op { words = w.clone() } }
+    let value = if p.kind == "date" { core.spoken_date(f.value) } else { f.value.clone() }
+    "${p.name}: $words $value".trim().clone()
+}
+
+priv fn draw_chips(s: State, left: f32, width: f32, y: f32, mut v: ui.View<Msg>) {
+    let look = s.look
+    let c = look.color
+    let chips: Vec<(str, Option<kit.Icon>, GridSide)> = []
+    for o in s.grid.sheet.sorts {
+        if s.prop(o.key) is .Some(p) { chips.push((p.name.clone(), .Some(if o.desc { .ArrowDown } else { .ArrowUp }), .Sort)) }
+    }
+    for f in s.grid.sheet.filters {
+        let words = grid_chip_words(s, f)
+        if !words.is_empty() { chips.push((words, .None, .Filter)) }
+    }
+    let x = left
+    for i in 0..chips.len() {
+        let (text, mark, side) = chips[i].clone()
+        let lead: f32 = if mark is .Some(_) { 17.0 } else { 0.0 }
+        let w = std.num.min(s.text_px(text, 12.5, .Body).ceil() + 22.0 + lead, width)
+        if x + w > left + width { break }
+        grid_put(mut v, "chip$i", grid_at(x, y + 10.0, w, 24.0), ui.Style { radius: 12.0, bg: .Some(rgb(c.light)) }) { mut v =>
+            kit.label(mut v, text, 11.0 + lead, 0.0, w - 20.0 - lead, 24.0, 12.5, rgb(c.active), slot(.Body), .Left)
+            if mark is .Some(which) { kit.icon(mut v, which, 10.0, 5.5, 13.0, rgb(c.active), kit.STROKE) }
+            grid_press(mut v, w, 24.0, text) { move _r => Msg.Grid { msg: .Panel { side } } }
+        }
+        x += w + 6.0
+    }
+}
+
+// The table. A layer holds the columns that move, or the ones that stay.
+
+priv struct GridLayer {
+    cols: Vec<GridColumn>
+    /// Added to a column's place to give its place in the layer.
+    shift: f32
+    w: f32
+    from: f32
+    to: f32
+    frozen: bool
+}
+
+priv fn GridLayer.shows(l: GridLayer, c: GridColumn) -> bool { c.x + l.shift + c.w > 0.0 && c.x + l.shift < l.w }
+
+priv fn grid_hover_row(z: GridZone) -> Option<u64> {
+    match z { .Cell { row, .. } | .Open { row } | .More { row } | .Link { row, .. } => .Some(row), _ => .None }
+}
+
+priv fn draw_table(s: State, width: f32, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let cols = s.grid_columns()
+    let frozen = s.frozen_width(cols)
+    let body = s.grid.geo.body
+    // The rows near the window: the table's place in the page against how far the page is moved.
+    let top = head_height(s) + s.grid_places().area + HEAD_H
+    let from = ui.engine.points(s.pane.reader.list.offset()) - top - 80.0
+    let to = from + s.view_height() + 160.0
+    let moving: Vec<GridColumn> = []
+    let still: Vec<GridColumn> = []
+    for col in cols { if col.frozen && frozen > 0.0 { still.push(col) } else { moving.push(col) } }
+    let shift = -(frozen + s.sideways())
+    let h = HEAD_H + body + FOOT_H
+    grid_put(mut v, "moving", grid_at(frozen, 0.0, width - frozen, h), ui.Style { clip_children: true }) { mut v =>
+        draw_layer(s, GridLayer { cols: moving.clone(), shift, w: width - frozen, from, to, frozen: false }, mut v)
+    }
+    if frozen > 0.0 {
+        grid_put(mut v, "still", grid_at(0.0, 0.0, frozen, h), ui.Style { clip_children: true, bg: .Some(rgb(c.paper)) }) { mut v =>
+            draw_layer(s, GridLayer { cols: still.clone(), shift: 0.0, w: frozen, from, to, frozen: true }, mut v)
+        }
+    }
+    draw_table_marks(s, width, cols, frozen, from, to, mut v)
+}
+
+/// What spans the table, or stands over its layers: group headings, the drag marks, the scroll bar and "New row".
+priv fn draw_table_marks(s: State, width: f32, cols: Vec<GridColumn>, frozen: f32, from: f32, to: f32, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let body = s.grid.geo.body
+    let foot = HEAD_H + body
+    let bar = if s.most_scroll() > 0.0 { BAR_H } else { 0.0 }
+    grid_put(mut v, "over", grid_at(0.0, 0.0, width, foot + FOOT_H + bar + NEW_H), ui.Style {}) { mut v =>
+        let items = s.grid.geo.items.len()
+        let first = grid_first_item(s.grid.geo.items, from)
+        for i in first..items {
+            let it = s.grid.geo.items[i]
+            if it.y >= to { break }
+            if it.row != core.NONE { continue }
+            let g = s.grid.sheet.groups.get_view(it.group) ?? continue
+            let y = HEAD_H + it.y + 16.0
+            let w = if g.color.is_empty() {
+                let tw = s.text_px(g.label, 13.0, .Bold).ceil() + 2.0
+                kit.label(mut v, g.label, 2.0, y, tw, 21.0, 13.0, rgb(c.ink), slot(.Bold), .Left)
+                tw + 4.0
+            } else { kit.pill(mut v, 0.0, y, g.label, g.color, kit_look(s.look)) }
+            kit.label(mut v, "${g.rows.len()}", w + 8.0, y, 40.0, 21.0, 12.5, rgb(c.muted), slot(.Body), .Left)
+            grid_fill(grid_at(0.0, HEAD_H + it.y + it.h - 1.0, std.num.min(width, s.content_width()), 1.0), rgb(c.line), 0.0, mut v)
+        }
+        // Where a dragged heading would land, and the edge being dragged.
+        let grip: Option<u64> = match s.grid.press { .Some(p) => match p.zone { .Edge { col } => .Some(col), _ => .None }, .None => match s.grid.hover { .Edge { col } => .Some(col), _ => .None } }
+        for col in cols {
+            let x = if col.frozen && frozen > 0.0 { col.x } else { col.x - s.sideways() }
+            if grip == .Some(col.prop) && x + col.w >= frozen - 1.0 { grid_fill(grid_at(x + col.w - 2.0, 0.0, 3.0, HEAD_H), rgb(c.button), 0.0, mut v) }
+        }
+        if s.grid.press is .Some(p) && p.moved && p.zone is .Head { col: moved } {
+            if s.drop_column(s.zone_at(p.to_x, p.to_y)) is .Some(target) && target != moved {
+                for col in cols {
+                    if col.prop != target { continue }
+                    let x = if col.frozen && frozen > 0.0 { col.x } else { col.x - s.sideways() }
+                    grid_fill(grid_at(x + if moved < target { col.w - 2.0 } else { -1.0 }, 0.0, 3.0, HEAD_H + std.num.min(body, 2000.0)), rgb(c.button), 0.0, mut v)
+                }
+            }
+            let name = s.grid.sheet.props[moved].name.clone()
+            let w = s.text_px(name, 13.0, .Body).ceil() + 24.0
+            grid_boxed(grid_at(p.to_x + 8.0, p.to_y + 6.0, w, 28.0), rgb(c.surface), rgb(c.line), 6.0, mut v)
+            kit.label(mut v, name, p.to_x + 20.0, p.to_y + 6.0, w - 16.0, 28.0, 13.0, rgb(c.ink), slot(.Body), .Left)
+        }
+        if bar > 0.0 { draw_bar_thumb(s, width, foot + FOOT_H + 2.0, mut v) }
+        let y = foot + FOOT_H + bar + 4.0
+        if s.grid.hover == .NewRow { grid_fill(grid_at(0.0, y, 96.0, 32.0), grid_shade(s.look), 6.0, mut v) }
+        kit.label(mut v, "New row", 29.0, y, 80.0, 32.0, 14.0, rgb(c.muted), slot(.Body), .Left)
+        kit.icon(mut v, .Plus, 5.0, y + 7.0, 18.0, rgb(c.muted), kit.STROKE)
+    }
+}
+
+fn draw_bar_thumb(s: State, width: f32, y: f32, mut v: ui.View<Msg>) {
+    let content = s.content_width()
+    let thumb = std.num.max(width * width / content, 40.0)
+    let x = (width - thumb) * s.sideways() / std.num.max(content - width, 1.0)
+    let c = s.look.color
+    grid_fill(grid_at(0.0, y + 2.0, width, 5.0), rgb(c.line).scale_alpha(0.5), 2.5, mut v)
+    grid_fill(grid_at(x, y + 2.0, thumb, 5.0), rgb(c.muted).scale_alpha(if s.grid.hover == .Bar { 0.9 } else { 0.55 }), 2.5, mut v)
+}
+
+priv fn draw_layer(s: State, l: GridLayer, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let look = s.look
+    let sheet_cols = l.cols.len()
+    let body = s.grid.geo.body
+    let items = s.grid.geo.items.len()
+    let first = grid_first_item(s.grid.geo.items, l.from)
+    let end = if sheet_cols == 0 { 0.0 } else { l.cols[sheet_cols - 1].x + l.cols[sheet_cols - 1].w }
+    // The columns that move carry the narrow last one, for adding a property and the rows' menus.
+    let edge = if l.frozen { end } else { (if sheet_cols == 0 { l.w - l.shift - END_W } else { end }) + END_W }
+    let hovered = grid_hover_row(s.grid.hover)
+    // Grounds and rules first.
+    if s.grid.hover is .Head { col } {
+        for k in l.cols { if k.prop == col { grid_fill(grid_at(k.x + l.shift, 0.0, k.w - 1.0, HEAD_H - 1.0), grid_shade(look), 0.0, mut v) } }
+    }
+    let line = rgb(c.line)
+    grid_fill(grid_at(0.0, HEAD_H - 1.0, std.num.min(l.w, edge + l.shift), 1.0), line, 0.0, mut v)
+    for k in l.cols {
+        if l.shows(k) { grid_fill(grid_at(k.x + l.shift + k.w - 1.0, 0.0, 1.0, HEAD_H), line, 0.0, mut v) }
+    }
+    for i in first..items {
+        let it = s.grid.geo.items[i]
+        if it.y >= l.to { break }
+        if it.row == core.NONE { continue }
+        let y = HEAD_H + it.y
+        let w = std.num.min(l.w, edge + l.shift)
+        if hovered == .Some(it.row) { grid_fill(grid_at(0.0, y, w, it.h - 1.0), grid_shade(look), 0.0, mut v) }
+        grid_fill(grid_at(0.0, y + it.h - 1.0, w, 1.0), line, 0.0, mut v)
+        for k in l.cols {
+            if l.shows(k) { grid_fill(grid_at(k.x + l.shift + k.w - 1.0, y, 1.0, it.h), line, 0.0, mut v) }
+        }
+    }
+    // Words.
+    for k in l.cols {
+        if !l.shows(k) { continue }
+        let p = s.grid.sheet.props[k.prop]
+        kit.label(mut v, p.name, k.x + l.shift + 32.0, 0.0, k.w - 40.0, HEAD_H - 1.0, 13.0, rgb(c.muted), slot(.Body), .Left)
+        draw_sum(s, k, l.shift, HEAD_H + body, mut v)
+    }
+    for i in first..items {
+        let it = s.grid.geo.items[i]
+        if it.y >= l.to { break }
+        if it.row == core.NONE { continue }
+        for k in l.cols { if l.shows(k) { draw_cell(s, it, k, l.shift, mut v) } }
+    }
+    // Icons are nodes, so they come after every mark.
+    for k in l.cols {
+        if l.shows(k) { kit.icon(mut v, grid_kind_icon(s.grid.sheet.props[k.prop].kind), k.x + l.shift + 11.0, 10.5, 15.0, rgb(c.muted), kit.STROKE) }
+    }
+    if !l.frozen && end + l.shift < l.w { kit.icon(mut v, .Plus, end + l.shift + 12.0, 9.5, 16.0, rgb(c.muted), kit.STROKE) }
+    for i in first..items {
+        let it = s.grid.geo.items[i]
+        if it.y >= l.to { break }
+        if it.row == core.NONE { continue }
+        for k in l.cols { if l.shows(k) { draw_cell_icons(s, it, k, l.shift, mut v) } }
+        if !l.frozen && hovered == .Some(it.row) && end + l.shift < l.w { kit.icon(mut v, .Ellipsis, end + l.shift + 11.0, HEAD_H + it.y + 11.0, 18.0, rgb(c.muted), kit.STROKE) }
+    }
+}
+
+priv fn draw_sum(s: State, k: GridColumn, shift: f32, y: f32, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let p = s.grid.sheet.props[k.prop]
+    let right = k.x + shift + k.w - 8.0
+    let label = ""
+    for (func, words) in core.totals_for(p.kind) { if func == p.func { label = words.clone() } }
+    if !label.is_empty() {
+        let value = s.text_px(p.sum, 12.5, .Body).ceil() + 2.0
+        let value = std.num.min(value, k.w - 16.0)
+        kit.label(mut v, p.sum, right - value, y, value, FOOT_H, 12.5, rgb(c.ink), slot(.Body), .Right)
+        let room = std.num.min(s.text_px(label, 12.0, .Body).ceil() + 2.0, k.w - value - 22.0)
+        kit.label(mut v, label, right - value - room - 6.0, y, room, FOOT_H, 12.0, rgb(c.muted), slot(.Body), .Right)
+    } else if s.grid.hover is .Foot { col } {
+        let ink = if col == k.prop { c.ink } else { c.muted }
+        kit.label(mut v, "Calculate", right - 80.0, y, 80.0, FOOT_H, 12.5, rgb(ink), slot(.Body), .Right)
+    }
+}
+
+/// Where a value's pills stand, from the cell's corner: (x, y, width, option).
+fn grid_pills(s: State, p: core.Prop, value: str, width: f32) -> Vec<(f32, f32, f32, str)> {
+    let out: Vec<(f32, f32, f32, str)> = []
+    let x: f32 = 12.0
+    let y: f32 = 9.5
+    for part in value.split("\n") {
+        if part.is_empty() { continue }
+        let w = s.text_px(part, 12.5, .Body).ceil() + 31.0
+        if x + w > width - 8.0 && x > 12.0 {
+            if !p.wrap { break }
+            x = 12.0
+            y += 25.0
+        }
+        out.push((x, y, w, part.clone()))
+        x += w + 4.0
+    }
+    out
+}
+
+fn grid_color(p: core.Prop, name: str) -> str {
+    for o in p.options { if o.name == name { return o.color.clone() } }
+    "gray"
+}
+
+priv fn draw_cell(s: State, it: GridItem, k: GridColumn, shift: f32, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let p = s.grid.sheet.props[k.prop]
+    let row = s.grid.sheet.rows.get_view(it.row) ?? return
+    let x = k.x + shift
+    let y = HEAD_H + it.y
+    let value = row.values[k.prop].clone()
+    if p.kind == "checkbox" {
+        let on = core.is_checked(value)
+        grid_boxed(grid_at(x + 12.0, y + 12.0, 16.0, 16.0), if on { rgb(c.button) } else { ui.Color.clear() }, rgb(if on { c.button } else { c.muted }), 4.0, mut v)
+        return
+    }
+    if core.has_options(p.kind) {
+        for (px, py, w, name) in grid_pills(s, p, value, k.w) {
+            // A pill wider than its cell is cut with the cell.
+            if px + w <= k.w - 2.0 { let _ = kit.pill(mut v, x + px, y + py, name, grid_color(p, name), kit_look(s.look)) }
+            else { kit.label(mut v, name, x + px, y + py, k.w - px - 8.0, 21.0, 12.5, rgb(c.ink), slot(.Body), .Left) }
+        }
+        return
+    }
+    let title = p.kind == "title"
+    let face: rich.Face = if title { .Bold } else { .Body }
+    let left: f32 = if title && !s.grid.sheet.plain { 39.0 } else { 12.0 }
+    let text = row.shown[k.prop].clone()
+    let empty_title = title && text.is_empty()
+    let ink = rgb(if empty_title || p.kind == "created" || p.kind == "edited" { c.muted } else { c.ink })
+    let text = if empty_title { "Untitled" } else { text }
+    let more: f32 = if title && s.grid.hover == (.Open { row: it.row }) || (title && grid_hover_row(s.grid.hover) == .Some(it.row)) { 58.0 }
+        else if !grid_link(p.kind, value).is_empty() { 24.0 } else { 0.0 }
+    let room = k.w - left - 10.0 - more
+    if p.wrap {
+        let lines = grid_wrap(s.kind, text, 14.0, face, grid_wrap_room(p.kind, k.w))
+        for i in 0..lines.len() { kit.label(mut v, lines[i], x + left, y + 10.0 + i.to_f32() * LINE_H, room, LINE_H, 14.0, ink, slot(face), .Left) }
+    } else {
+        let align: ui.TextAlign = if p.kind == "number" { .Right } else { .Left }
+        kit.label(mut v, text, x + left, y, room, ROW_H - 1.0, 14.0, ink, slot(face), align)
+    }
+}
+
+priv fn draw_cell_icons(s: State, it: GridItem, k: GridColumn, shift: f32, mut v: ui.View<Msg>) {
+    let c = s.look.color
+    let p = s.grid.sheet.props[k.prop]
+    let row = s.grid.sheet.rows.get_view(it.row) ?? return
+    let x = k.x + shift
+    let y = HEAD_H + it.y
+    let value = row.values[k.prop].clone()
+    if p.kind == "checkbox" {
+        if core.is_checked(value) { kit.icon(mut v, .Check, x + 14.0, y + 14.0, 12.0, rgb(c.on_button), 3.0) }
+        return
+    }
+    if p.kind == "title" {
+        if !s.grid.sheet.plain {
+            let glyph = page_glyph(row.icon)
+            v.zstack_box(ui.Box { w: .Fixed(x + 33.0), h: .Fixed(y + 30.0) }) { mut v =>
+                kit.label(mut v, glyph, x + 10.0, y + 10.0, 20.0, 20.0, 14.0, rgb(c.ink), slot(.Body), .Center)
+            }
+        }
+        if grid_hover_row(s.grid.hover) == .Some(it.row) {
+            let bx = x + k.w - 58.0
+            let over = s.grid.hover == (.Open { row: it.row })
+            v.zstack_box(ui.Box { w: .Fixed(bx + 54.0), h: .Fixed(y + 31.0) }) { mut v =>
+                grid_boxed(grid_at(bx, y + 9.0, 54.0, 22.0), rgb(if over { c.panel } else { c.surface }), rgb(c.line), 5.0, mut v)
+                kit.label(mut v, "Open", bx + 21.0, y + 9.0, 30.0, 22.0, 11.0, rgb(c.muted), slot(.Bold), .Left)
+                kit.icon(mut v, .Maximize2, bx + 6.0, y + 14.0, 12.0, rgb(c.muted), kit.STROKE)
+            }
+        }
+        return
+    }
+    if !grid_link(p.kind, value).is_empty() { kit.icon(mut v, .ArrowUpRight, x + k.w - 23.0, y + 12.5, 15.0, rgb(if s.grid.hover == (.Link { row: it.row, col: k.prop }) { c.ink } else { c.muted }), kit.STROKE) }
+}

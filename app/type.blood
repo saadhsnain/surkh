@@ -1,0 +1,110 @@
+/// Fonts: loading them, and asking the window how wide text is.
+namespace surkh
+
+/// Blood's own fonts use the slots below this one.
+const FIRST_FACE: u8 = 16u8
+
+pub service Ruler {
+    /// How wide `text` is on one line, in points.
+    fn width(text: str, size: f32, face: rich.Face) -> f32
+}
+
+pub layer Ruler.Window(host: u64): Ruler needs { ui.WindowHost } {
+    fn width(text: str, size: f32, face: rich.Face) -> f32 {
+        let none: [u8] = text[0..0]
+        ui.WindowHost.measure_text(host, text, size, slot(face).to_u64(), none)
+    }
+}
+
+/// What the app knows about its fonts. `rise` moves a run so that all fonts on a line share a baseline.
+/// `kit` is what pictures are made with.
+pub struct Type { kit: draw.Kit, rise: Vec<f32> }
+
+pub fn slot(face: rich.Face) -> u8 { FIRST_FACE + face.index().to_u8() }
+
+pub fn font(face: rich.Face, size: f32) -> ui.Font { ui.Font.sized(size, slot(face)) }
+
+/// How far down a run must move to sit on the baseline of `base` text on the same line.
+pub fn Type.drop(t: Type, base: rich.Face, base_size: f32, face: rich.Face, size: f32) -> f32 {
+    t.rise[base.index()] * base_size - t.rise[face.index()] * size
+}
+
+const FILES: [str; 7] = ["SurkhSans-Regular.ttf", "SurkhSans-SemiBold.ttf", "SurkhSans-Italic.ttf", "SurkhSans-SemiBoldItalic.ttf", "JetBrainsMono-Regular.ttf", "JetBrainsMono-Italic.ttf", "STIXTwoMath-Regular.otf"]
+
+extern service Mac {
+    fn executable_path(@ptr mut buf: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath"
+}
+
+/// Where this program's file is.
+priv fn executable() -> str needs { std.os.Libc, std.sys.Fs, Mac } {
+    let buf = std.buf.filled<u8>(4096, 0u8)
+    let room: u32 = 4096
+    let bytes: [u8] = std.buf.slice_mut<u8>(mut buf, 0, 4096)
+    if Mac.executable_path(mut bytes, mut room) != 0 { return "" }
+    let n: u64 = 0
+    while n < 4096 && bytes[n] != 0u8 { n += 1 }
+    let path = std.text.from_utf8_lossy(bytes[0..n])
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// The folder with the fonts and pictures: inside an app bundle, `Contents/Resources`; otherwise `assets` beside the
+/// program's folder.
+pub fn asset_folder() -> str needs { std.os.Libc, std.sys.Fs, Mac } {
+    let bin = std.path.parent(executable()) ?? "."
+    if bin.ends_with("/Contents/MacOS") { "$bin/../Resources" } else { "$bin/../assets" }
+}
+
+/// Loads the fonts into `sh`. A missing file leaves Blood's own font in that slot, and its name is returned.
+pub fn load_fonts(mut sh: ui.Window, folder: str) -> (Type, Vec<str>) needs { ui.WindowHost } {
+    let missing: Vec<str> = []
+    let rise: Vec<f32> = []
+    for i in 0..rich.FACES {
+        let face = FIRST_FACE + i.to_u8()
+        let name = FILES[i].clone()
+        if !sh.font(face, "$folder/$name", 0u8) { missing.push(name) }
+        // Measured at a large size, because the answer is rounded to whole pixels.
+        rise.push(match sh.font_metrics(200.0, face) { .Some(m) => (m.ascent - m.descent) / 400.0, .None => 0.36 })
+    }
+    let adv = provide { Ruler.Window(sh.host_handle()) } {
+        rich.Advances.new() { face, letter => Ruler.width(letter, 100.0, face) / 100.0 }
+    }
+    (Type { kit: draw.Kit { adv: move adv, look: theme.Theme.dark() }, rise: move rise }, move missing)
+}
+
+/// Movement as the look asks for it: a fast start and a soft stop.
+pub fn gentle(look: theme.Theme) -> motion.Spring { motion.Spring { duration: look.motion.gentle, bounce: 0.0 } }
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// The tint under a row that is pointed at.
+pub fn hover_tint(look: theme.Theme) -> ui.Color { ui.Color.from_rgb(look.color.hover, look.color.hover_alpha) }
+
+/// Where one line of text goes in a row: `x` from the left and `w` wide. Text that is too long gets an ellipsis.
+pub fn mark_at(x: f32, w: f32, size: theme.TextSize, color: ui.Color, face: rich.Face) -> ui.PaintText {
+    mark_to(x, w, size, color, face, .Left)
+}
+
+/// The same, with the text to one side or in the middle.
+pub fn mark_to(x: f32, w: f32, size: theme.TextSize, color: ui.Color, face: rich.Face, align: ui.TextAlign) -> ui.PaintText {
+    // Blood wraps text, from the top and to the left, in a box that has room for two lines.
+    let h = std.num.min(size.line, size.size * 1.5)
+    ui.PaintText { at: ui.Rect { x, y: (size.line - h) / 2.0, w, h }, color, font: ui.Font.aligned(size.size, slot(face), align) }
+}
+
+/// Two boxes, one in the other, that put something at `at` over what was painted.
+pub fn around(at: ui.Rect) -> ui.Box { ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y } } }
+pub fn within(at: ui.Rect, style: ui.StyleId) -> ui.Box { ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), style } }
+
+/// Whether a press ended on the thing where it began. `x` and `y` are measured from its corner.
+pub fn is_inside(x: f32, y: f32, r: ui.Rect) -> bool { x >= 0.0 && x < r.w && y >= 0.0 && y < r.h }
+
+/// The look as the kit's controls want it.
+pub fn kit_look(look: theme.Theme) -> kit.Look {
+    let c = look.color
+    kit.Look {
+        paper: rgb(c.paper), panel: rgb(c.panel), surface: rgb(c.surface), ink: rgb(c.ink), soft: rgb(c.soft), muted: rgb(c.muted)
+        line: rgb(c.line), hover: hover_tint(look), accent: rgb(c.button), on_accent: rgb(c.on_button), light: rgb(c.light)
+        shadow: ui.Color.from_rgb(0x000000, if look.dark { 0.33 } else { 0.12 })
+        body: slot(.Body), bold: slot(.Bold), code: slot(.Code), dark: look.dark
+    }
+}

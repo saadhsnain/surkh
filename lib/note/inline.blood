@@ -1,0 +1,622 @@
+/// Inline Markdown of one line: the words without their signs, and where every letter of them stands. The editor changes
+/// styled text letter by letter and writes it back with `serialize`, so that no broken or doubled signs are left.
+namespace note
+
+pub const BOLD: u32 = 1
+pub const ITALIC: u32 = 2
+pub const STRIKE: u32 = 4
+pub const MARK: u32 = 8
+pub const UNDER: u32 = 16
+pub const CODE: u32 = 32
+pub const MATH: u32 = 64
+pub const LINK: u32 = 128
+
+/// Styles whose signs keep everything between them as it is written.
+const VERBATIM: u32 = 96
+
+/// Styles whose signs may not touch a space from inside.
+const TIGHT: u32 = 15
+
+/// A stretch of the line with signs around it: the signs are `open..words` and `end..close`.
+@derive(Copy, Eq, Show)
+priv struct Wrap { bit: u32, open: u64, words: u64, end: u64, close: u64, url: u64 = 0 }
+
+/// Bytes that are shown as something else, such as `\*` or `&amp;`.
+priv struct Swap { from: u64, to: u64, shown: str }
+
+priv struct Scan {
+    wraps: Vec<Wrap> = []
+    swaps: Vec<Swap> = []
+    urls: Vec<Link> = []
+}
+
+@derive(Copy)
+priv struct Open { c: u8, at: u64, left: u64 }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn is_punct(c: u8) -> bool { c < 128 && c > 32 && !std.text.is_ascii_alnum(c) }
+
+priv fn starts(s: view str, at: u64, what: str) -> bool {
+    if at + what.len() > s.len() { return false }
+    for i in 0..what.len() { if s.byte(at + i) != what.byte(i) { return false } }
+    true
+}
+
+priv fn find_in(s: view str, what: str, from: u64, to: u64) -> Option<u64> {
+    let i = from
+    while i + what.len() <= to {
+        if starts(s, i, what) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn run_at(s: view str, at: u64, to: u64) -> u64 {
+    let n: u64 = 1
+    while at + n < to && s.byte(at + n) == s.byte(at) { n += 1 }
+    n
+}
+
+/// The closing bracket for the one at `at`.
+priv fn pair_of(s: view str, at: u64, to: u64) -> Option<u64> {
+    let (open, shut): (u8, u8) = (s.byte(at), if s.byte(at) == '[' { ']' } else { ')' })
+    let deep: u64 = 0
+    let i = at
+    while i < to {
+        let c = s.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == open { deep += 1 } else if c == shut {
+            deep -= 1
+            if deep == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Where the formula that starts at the `$` at `at` ends, as the ranges of its source and of all of it.
+/// Prices are not formulas: the first `$` must touch what follows it, the last one what is before it, and neither may
+/// touch a letter or digit outside.
+fn formula_at(s: view str, at: u64) -> Option<(u64, u64, u64)> {
+    let n: u64 = if at + 1 < s.len() && s.byte(at + 1) == '$' { 2 } else { 1 }
+    let from = at + n
+    if from >= s.len() || s.byte(from) == '$' || (n == 1 && is_space(s.byte(from))) { return .None }
+    if at > 0 && (std.text.is_ascii_alnum(s.byte(at - 1)) || s.byte(at - 1) == '$') { return .None }
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '\n' && i + 1 < s.len() && s.byte(i + 1) == '\n' { return .None }
+        if c != '$' { i += 1; continue }
+        if n == 2 {
+            if i + 1 < s.len() && s.byte(i + 1) == '$' { return if s[from..i].trim_view().is_empty() { .None } else { .Some((from, i, i + 2)) } }
+            return .None
+        }
+        let touches = i + 1 < s.len() && (std.text.is_ascii_alnum(s.byte(i + 1)) || s.byte(i + 1) == '$')
+        return if is_space(s.byte(i - 1)) || touches { .None } else { .Some((from, i, i + 1)) }
+    }
+    .None
+}
+
+priv fn Scan.link(mut out: Scan, open: u64, words: u64, end: u64, close: u64, move to: Link) {
+    out.urls.push(move to)
+    out.wraps.push(Wrap { bit: LINK, open, words, end, close, url: out.urls.len() - 1 })
+}
+
+/// Finds the signs in `from..to`. A link's label is a world of its own.
+priv fn scan(s: view str, from: u64, to: u64, mut out: Scan) {
+    let open: Vec<Open> = []
+    let i = from
+    while i < to {
+        let c = s.byte(i)
+        if c == '\\' {
+            if i + 1 < to && is_punct(s.byte(i + 1)) {
+                out.swaps.push(Swap { from: i, to: i + 2, shown: s[i + 1..i + 2].clone() })
+                i += 2
+            } else { i += 1 }
+        } else if c == '`' {
+            let n = run_at(s, i, to)
+            let j = i + n
+            let shut: Option<u64> = .None
+            while j < to {
+                if s.byte(j) != '`' { j += 1; continue }
+                let m = run_at(s, j, to)
+                if m == n { shut = .Some(j); break }
+                j += m
+            }
+            if shut is .Some(e) {
+                let (a, b) = (i + n, e)
+                if b - a > 2 && s.byte(a) == ' ' && s.byte(b - 1) == ' ' && !s[a..b].trim_view().is_empty() {
+                    a += 1
+                    b -= 1
+                }
+                out.wraps.push(Wrap { bit: CODE, open: i, words: a, end: b, close: e + n })
+                i = e + n
+            } else { i += n }
+        } else if c == '$' {
+            if formula_at(s[0..to], i) is .Some((a, z, e)) {
+                out.wraps.push(Wrap { bit: MATH, open: i, words: a, end: z, close: e })
+                i = e
+            } else { i += run_at(s, i, to) }
+        } else if c == '&' {
+            let found: Option<(u64, str)> = .None
+            for (name, shown) in [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&nbsp;", " ")] {
+                if starts(s, i, name) && i + name.len() <= to { found = .Some((name.len(), shown.clone())) }
+            }
+            if found is .Some((n, shown)) {
+                out.swaps.push(Swap { from: i, to: i + n, shown: shown.clone() })
+                i += n
+            } else { i += 1 }
+        } else if c == '<' {
+            if starts(s, i, "<u>") && i + 3 <= to {
+                open.push(Open { c: '<', at: i, left: 3 })
+                i += 3
+            } else if starts(s, i, "</u>") && i + 4 <= to && open.find_index({ o => o.c == '<' }) is .Some(k) {
+                let o = open[k]
+                out.wraps.push(Wrap { bit: UNDER, open: o.at, words: o.at + 3, end: i, close: i + 4 })
+                open.truncate(k)
+                i += 4
+            } else if starts(s, i, "<br>") && i + 4 <= to {
+                out.swaps.push(Swap { from: i, to: i + 4, shown: "\n" })
+                i += 4
+            } else { i += 1 }
+        } else if c == '[' && i + 1 < to && s.byte(i + 1) == '[' && find_in(s, "]]", i + 2, to) is .Some(e) && !s[i + 2..e].trim_view().is_empty() && !s[i + 2..e].contains("[[") {
+            let inside = s[i + 2..e].clone()
+            let bar = find_in(inside, "|", 0, inside.len())
+            let target = match bar { .Some(b) => inside[0..b].clone(), .None => inside.clone() }
+            if target.ends_with("\\") { target = target[0..target.len() - 1].clone() }
+            let words = match bar { .Some(b) => if b + 1 < inside.len() { i + 3 + b } else { i + 2 }, .None => i + 2 }
+            out.link(i, words, e, e + 2, .Note { target: target.trim() })
+            i = e + 2
+        } else if (c == '[' || (c == '!' && i + 1 < to && s.byte(i + 1) == '[')) && pair_of(s, if c == '!' { i + 1 } else { i }, to) is .Some(shut)
+            && shut + 1 < to && s.byte(shut + 1) == '(' && pair_of(s, shut + 1, to) is .Some(e) && shut > (if c == '!' { i + 2 } else { i + 1 }) {
+            let words = if c == '!' { i + 2 } else { i + 1 }
+            let url = s[shut + 2..e].trim()
+            // A title may follow the address: [label](address "title").
+            if find_in(url, " \"", 0, url.len()) is .Some(q) { url = url[0..q].trim() }
+            if url.starts_with("<") && url.ends_with(">") { url = url[1..url.len() - 1].clone() }
+            out.link(i, words, shut, e + 1, .Web { url })
+            scan(s, words, shut, mut out)
+            i = e + 1
+        } else if (c == 'h' || c == 'w') && (starts(s, i, "http://") || starts(s, i, "https://") || starts(s, i, "www.")) && (i == from || !std.text.is_ascii_alnum(s.byte(i - 1))) {
+            let e = i
+            while e < to && !is_space(s.byte(e)) && s.byte(e) != '<' && s.byte(e) != '`' && s.byte(e) != '[' && s.byte(e) != '\\' { e += 1 }
+            while e > i && (s.byte(e - 1) == '.' || s.byte(e - 1) == ',' || s.byte(e - 1) == ';' || s.byte(e - 1) == ':' || s.byte(e - 1) == '!' || s.byte(e - 1) == '?' || s.byte(e - 1) == ')' || s.byte(e - 1) == '*' || s.byte(e - 1) == '_' || s.byte(e - 1) == '~' || s.byte(e - 1) == '=') { e -= 1 }
+            let shown = s[i..e].clone()
+            if shown.ends_with("//") || shown == "www" {
+                i = e
+                continue
+            }
+            out.link(i, i, e, e, .Web { url: if c == 'w' { "http://$shown" } else { shown } })
+            i = e
+        } else if c == '*' || c == '_' || c == '~' || c == '=' {
+            let n = run_at(s, i, to)
+            let before: u8 = if i > from { s.byte(i - 1) } else { ' ' }
+            let after: u8 = if i + n < to { s.byte(i + n) } else { ' ' }
+            let can_close = !is_space(before) && !(c == '_' && (std.text.is_ascii_alnum(after) || after >= 128))
+            let can_open = !is_space(after) && !(c == '_' && (std.text.is_ascii_alnum(before) || before >= 128))
+            let fits = if c == '~' { n <= 2 } else if c == '=' { n == 2 } else { true }
+            let used: u64 = 0
+            while fits && can_close && used < n {
+                let left = n - used
+                // A sign closes one as long as itself first. One never takes half of two.
+                let found: Option<u64> = .None
+                for k in 0..open.len() {
+                    let j = open.len() - 1 - k
+                    let o = open[j]
+                    if o.c != c { continue }
+                    if o.left == left { found = .Some(j); break }
+                    if found is .None && (c == '~' || c == '=' || (left >= 2 && o.left >= 2) || o.left == 3 || left >= 3) { found = .Some(j) }
+                }
+                let .Some(j) = found else { break }
+                let o = open[j]
+                let take: u64 = if c == '~' || c == '=' { std.num.min(o.left, left) } else if left >= 2 && o.left >= 2 { 2 } else { 1 }
+                let bit = if c == '~' { STRIKE } else if c == '=' { MARK } else if take == 2 { BOLD } else { ITALIC }
+                out.wraps.push(Wrap { bit, open: o.at + o.left - take, words: o.at + o.left, end: i + used, close: i + used + take })
+                open[j].left -= take
+                used += take
+                open.truncate(if open[j].left == 0 { j } else { j + 1 })
+            }
+            if fits && can_open && used < n && n - used <= 3 { open.push(Open { c, at: i + used, left: n - used }) }
+            i += n
+        } else { i += 1 }
+    }
+}
+
+priv fn is_special(c: u8) -> bool {
+    c == '\\' || c == '`' || c == '$' || c == '&' || c == '<' || c == '[' || c == '*' || c == '_' || c == '~' || c == '=' || c == ':' || c == '.'
+}
+
+priv fn style_of(bits: u32) -> Style {
+    Style {
+        bold: bits & BOLD != 0, italic: bits & ITALIC != 0, strike: bits & STRIKE != 0, code: bits & CODE != 0
+        mark: bits & MARK != 0, under: bits & UNDER != 0, math: bits & MATH != 0
+    }
+}
+
+/// The words of `from..to` without their signs, and where each of their bytes stands, counted from `base`.
+pub fn read_inline(s: view str, from: u64, to: u64, base: u64) -> (Text, Vec<u32>) {
+    let plain = true
+    for i in from..to { if is_special(s.byte(i)) { plain = false; break } }
+    let out: Scan = Scan {}
+    if !plain { scan(s, from, to, mut out) }
+    if out.wraps.is_empty() && out.swaps.is_empty() {
+        let map: Vec<u32> = Vec.with_capacity(to - from + 1)
+        for i in from..=to { map.push((i - base).to_u32()) }
+        return (Text { plain: s[from..to].clone() }, move map)
+    }
+    let n = to - from
+    let hidden: Vec<bool> = [false for _ in 0..n]
+    let bits: Vec<u32> = [0u32 for _ in 0..n]
+    let lead: Vec<u64> = [0u64 for _ in 0..n]
+    for w in out.wraps {
+        for i in w.open..w.words { hidden[i - from] = true }
+        for i in w.end..w.close { hidden[i - from] = true }
+        for i in w.words..w.end {
+            bits[i - from] |= w.bit
+            if w.bit == LINK { lead[i - from] = w.url + 1 }
+        }
+    }
+    // A formula has a mark of its own, even beside another.
+    let formula: Vec<u64> = [0u64 for _ in 0..n]
+    for k in 0..out.wraps.len() {
+        let w = out.wraps[k]
+        if w.bit == MATH { for i in w.words..w.end { formula[i - from] = k + 1 } }
+    }
+    out.swaps.sort_by({ (a: Swap, b: Swap) -> std.Ordering => a.from.cmp(b.from) })
+    let text = std.bytes.Bytes.new()
+    let map: Vec<u32> = Vec.with_capacity(n + 1)
+    let marks: Vec<Inline> = []
+    let last: (u32, u64, u64) = (0, 0, 0)
+    let next: u64 = 0
+    let i = from
+    while i < to {
+        while next < out.swaps.len() && out.swaps[next].from < i { next += 1 }
+        if hidden[i - from] { i += 1; continue }
+        let start = text.len()
+        let k = i - from
+        let over = i + 1
+        if next < out.swaps.len() && out.swaps[next].from == i {
+            text.push_str(out.swaps[next].shown)
+            over = out.swaps[next].to
+        } else { text.push_byte(s.byte(i)) }
+        for _ in start..text.len() { map.push((i - base).to_u32()) }
+        let here = (bits[k], lead[k], formula[k])
+        if here.0 != 0 {
+            if !marks.is_empty() && marks[marks.len() - 1].end == start && last.0 == here.0 && last.1 == here.1 && last.2 == here.2 {
+                marks[marks.len() - 1].end = text.len()
+            } else {
+                let link = if here.1 == 0 { Link.None } else { out.urls[here.1 - 1].clone() }
+                marks.push(Inline { start, end: text.len(), style: style_of(here.0), link })
+            }
+        }
+        last = here
+        i = over
+    }
+    map.push((to - base).to_u32())
+    (Text { plain: std.text.from_utf8_lossy(text.view_of()), marks: move marks }, move map)
+}
+
+// Editing letter by letter.
+
+/// One visible letter: the bytes `from..to` that stand for it, the styles on it, and which signs made them.
+pub struct Glyph {
+    from: u64 = 0
+    to: u64 = 0
+    raw: str
+    shown: str
+    bits: u32 = 0
+    /// Which entry of `Line.links` it belongs to, plus one.
+    link: u64 = 0
+    /// `__` and `_` in place of `**` and `*`, and how many back ticks or dollar signs.
+    under_bold: bool = false
+    under_italic: bool = false
+    ticks: u64 = 0
+}
+
+/// A line as its letters. `links` holds the signs in front of and behind each link.
+pub struct Line { glyphs: Vec<Glyph> = [], links: Vec<(str, str)> = [] }
+
+/// Takes `from..to` apart into letters.
+pub fn glyphs(s: view str, from: u64, to: u64) -> Line {
+    let out: Scan = Scan {}
+    scan(s, from, to, mut out)
+    out.swaps.sort_by({ (a: Swap, b: Swap) -> std.Ordering => a.from.cmp(b.from) })
+    let line = Line {}
+    let link_of: Vec<u64> = [0u64 for _ in out.urls]
+    for w in out.wraps {
+        if w.bit != LINK { continue }
+        line.links.push((s[w.open..w.words].clone(), s[w.end..w.close].clone()))
+        link_of[w.url] = line.links.len()
+    }
+    let next: u64 = 0
+    let i = from
+    while i < to {
+        let g = Glyph { from: i, raw: "", shown: "" }
+        let hidden = false
+        for w in out.wraps {
+            if (i >= w.open && i < w.words) || (i >= w.end && i < w.close) { hidden = true }
+            if i < w.words || i >= w.end { continue }
+            g.bits |= w.bit
+            if w.bit == LINK { g.link = link_of[w.url] }
+            if w.bit == BOLD && s.byte(w.open) == '_' { g.under_bold = true }
+            if w.bit == ITALIC && s.byte(w.open) == '_' { g.under_italic = true }
+            if w.bit == CODE || w.bit == MATH { g.ticks = w.words - w.open - (if w.bit == CODE && s.byte(w.words - 1) == ' ' { 1 } else { 0 }) }
+        }
+        if hidden { i += 1; continue }
+        while next < out.swaps.len() && out.swaps[next].from < i { next += 1 }
+        if next < out.swaps.len() && out.swaps[next].from == i {
+            g.to = out.swaps[next].to
+            g.shown = out.swaps[next].shown.clone()
+        } else {
+            let d = std.text.decode_char(s, i)
+            g.to = std.num.min(i + std.num.max(d.len, 1), to)
+            g.shown = s[i..g.to].clone()
+        }
+        g.raw = s[i..g.to].clone()
+        i = g.to
+        line.glyphs.push(move g)
+    }
+    line
+}
+
+/// Adds the letters of `more` to `line`, keeping their links apart.
+pub fn Line.join(mut line: Line, move more: Line) {
+    let n = line.links.len()
+    for l in more.links { line.links.push((l.0.clone(), l.1.clone())) }
+    for g in more.glyphs {
+        let c = g.clone()
+        if c.link > 0 { c.link += n }
+        line.glyphs.push(move c)
+    }
+}
+
+/// The signs a letter needs, outermost first.
+const ORDER: [u32; 8] = [LINK, UNDER, MARK, STRIKE, BOLD, ITALIC, CODE, MATH]
+
+/// One pair of signs that is open while writing.
+@derive(Copy, Eq)
+priv struct Held { bit: u32, variant: u64, link: u64 }
+
+priv fn held_of(g: Glyph, bit: u32) -> Held {
+    let variant: u64 = if bit == BOLD { if g.under_bold { 1 } else { 0 } } else if bit == ITALIC { if g.under_italic { 1 } else { 0 } } else if bit == MATH { std.num.max(g.ticks, 1) } else { 0 }
+    Held { bit, variant, link: if bit == LINK { g.link } else { 0 } }
+}
+
+priv fn sign_of(h: Held, links: Vec<(str, str)>, shut: bool) -> str {
+    if h.bit == LINK {
+        let l = links.get_view(h.link - 1) ?? return ""
+        return if shut { l.1.clone() } else { l.0.clone() }
+    }
+    if h.bit == UNDER { return if shut { "</u>" } else { "<u>" } }
+    if h.bit == MARK { return "==" }
+    if h.bit == STRIKE { return "~~" }
+    if h.bit == BOLD { return if h.variant == 1 { "__" } else { "**" } }
+    if h.bit == ITALIC { return if h.variant == 1 { "_" } else { "*" } }
+    let out: str = ""
+    for _ in 0..std.num.max(h.variant, 1) { out.push("$$") }
+    out
+}
+
+priv fn is_word_start(s: str) -> bool { !s.is_empty() && (std.text.is_ascii_alnum(s.byte(0)) || s.byte(0) >= 128) }
+
+/// Whether link `link` of the line is written in `[[ ]]` or as a bare address: nothing inside it is read as Markdown.
+priv fn takes_no_signs(line: Line, link: u64) -> bool {
+    if link == 0 { return false }
+    let l = line.links.get_view(link - 1) ?? return false
+    l.0.is_empty() || l.0.starts_with("[[") || l.0.starts_with("![[")
+}
+
+/// How a letter is put down. Inside code and formulas nothing stands for anything else.
+priv fn written(g: Glyph, bits: u32) -> str {
+    if bits & VERBATIM != 0 { g.shown.clone() } else { g.raw.clone() }
+}
+
+/// `bare` keeps every sign off the spaces.
+priv fn write_line(line: Line, mut at: Vec<(u64, u64)>, bare: bool = false) -> str {
+    let n = line.glyphs.len()
+    // What each letter may carry: emphasis does not begin or end with a space.
+    // A line break inside a line is written `<br>`, which code cannot hold.
+    // A formula made code is code.
+    let bits: Vec<u32> = [if g.shown == "\n" { g.bits & (VERBATIM ^ 255u32) } else if g.bits & CODE != 0 { g.bits & (MATH ^ 255u32) } else { g.bits } for g in line.glyphs]
+    // A formula is one piece: it has the styles that all of it has.
+    let first: u64 = 0
+    while first < n {
+        if bits[first] & MATH == 0 { first += 1; continue }
+        let to = first
+        let common = bits[first]
+        while to < n && bits[to] & MATH != 0 && line.glyphs[to].link == line.glyphs[first].link {
+            common = common & bits[to]
+            to += 1
+        }
+        for k in first..to { bits[k] = common }
+        first = to
+    }
+    let whole: Vec<bool> = [takes_no_signs(line, g.link) for g in line.glyphs]
+    // A link written as its own target takes styles only as a whole: signs inside would be a part of the address.
+    let from: u64 = 0
+    while from < n {
+        if !whole[from] { from += 1; continue }
+        let to = from
+        let common = bits[from]
+        while to < n && line.glyphs[to].link == line.glyphs[from].link {
+            common = common & bits[to]
+            to += 1
+        }
+        for k in from..to { bits[k] = common & (VERBATIM ^ 255u32) }
+        from = to
+    }
+    let i: u64 = 0
+    while i < n {
+        let blank = line.glyphs[i].shown == " " || line.glyphs[i].shown == "\n"
+        if !blank || bits[i] & VERBATIM != 0 || whole[i] { i += 1; continue }
+        let j = i
+        while j < n && (line.glyphs[j].shown == " " || line.glyphs[j].shown == "\n") && bits[j] & VERBATIM == 0 && !whole[j] { j += 1 }
+        let around = if i > 0 && j < n && !bare { bits[i - 1] & bits[j] } else { 0 }
+        for k in i..j { bits[k] = (bits[k] & (TIGHT ^ 255u32)) | (around & TIGHT) }
+        i = j
+    }
+    let out: str = ""
+    let open: Vec<Held> = []
+    // What closes each open pair.
+    let shuts: Vec<str> = []
+    at.truncate(0)
+    for k in 0..n {
+        let g = line.glyphs.get_view(k) ?? break
+        // The first pair that this letter no longer has closes, with all inside it.
+        let keep: u64 = 0
+        while keep < open.len() && bits[k] & open[keep].bit != 0 && held_of(g, open[keep].bit) == open[keep] { keep += 1 }
+        // A link that begins here is not to be cut in two, so what ends inside it closes before it.
+        if g.link > 0 && (k == 0 || line.glyphs[k - 1].link != g.link) {
+            for j in 0..keep {
+                let through = k
+                while through < n && line.glyphs[through].link == g.link && bits[through] & open[j].bit != 0 { through += 1 }
+                if through < n && line.glyphs[through].link == g.link {
+                    keep = j
+                    break
+                }
+            }
+        }
+        // No sign can open inside code or a formula: those close first, and open again.
+        let have: u32 = 0
+        for j in 0..keep { have = have | open[j].bit }
+        if bits[k] & (have ^ 255u32) != 0 {
+            for j in 0..keep { if open[j].bit & VERBATIM != 0 { keep = j; break } }
+        }
+        while open.len() > keep {
+            out.push(shuts[shuts.len() - 1])
+            shuts.truncate(shuts.len() - 1)
+            open.truncate(open.len() - 1)
+        }
+        // The pair that reaches furthest opens first, so that few have to be opened again.
+        let wanted: Vec<(u64, Held)> = []
+        for bit in ORDER {
+            if bits[k] & bit == 0 || open.any({ h => h.bit == bit }) { continue }
+            let h = held_of(g, bit)
+            let far = k
+            while far + 1 < n && bits[far + 1] & bit != 0 && held_of(line.glyphs[far + 1], bit) == h { far += 1 }
+            // Code, formulas and bare targets open last, inside everything else.
+            far = if bit == CODE || bit == MATH || (bit == LINK && takes_no_signs(line, g.link)) { 0 } else { far + 1 }
+            let place: u64 = 0
+            while place < wanted.len() && wanted[place].0 >= far { place += 1 }
+            try { wanted.insert(place, (far, h))? } catch { std.NotFound { .. } => () }
+        }
+        for w in wanted {
+            let h = w.1
+            // `_` does not open in the middle of a word.
+            let as_written = h
+            if (h.bit == ITALIC || h.bit == BOLD) && h.variant == 1 && !out.is_empty() && std.text.is_ascii_alnum(out.byte(out.len() - 1)) { as_written.variant = 0 }
+            if h.bit == CODE {
+                // Its signs must differ from every run of back ticks inside, and a space goes on both sides of code
+                // that would otherwise lose a letter.
+                let inside: str = ""
+                for j in k..n {
+                    // Any other sign that begins or ends closes the code first.
+                    if bits[j] != bits[k] || line.glyphs[j].link != g.link || held_of(line.glyphs[j], CODE) != h { break }
+                    inside.push(written(line.glyphs[j], bits[j]))
+                }
+                let sign = free_ticks(inside, std.num.max(g.ticks, 1))
+                let edge: str = if needs_pad(inside) { " " } else { "" }
+                out.push("$sign$edge")
+                shuts.push("$edge$sign")
+            } else {
+                out.push(sign_of(as_written, line.links, false))
+                shuts.push(sign_of(as_written, line.links, true))
+            }
+            open.push(h)
+        }
+        let from = out.len()
+        out.push(written(g, bits[k]))
+        at.push((from, out.len()))
+    }
+    while !shuts.is_empty() {
+        out.push(shuts[shuts.len() - 1])
+        shuts.truncate(shuts.len() - 1)
+    }
+    out
+}
+
+/// The back ticks around `inside`: `like` many, unless a run of just that many is in it.
+priv fn free_ticks(inside: str, like: u64) -> str {
+    let runs: Vec<u64> = []
+    let run: u64 = 0
+    for i in 0..=inside.len() {
+        if i < inside.len() && inside.byte(i) == '`' { run += 1; continue }
+        if run > 0 { runs.push(run) }
+        run = 0
+    }
+    let count = like
+    if runs.any({ r => r == count }) {
+        count = 1
+        while runs.any({ r => r == count }) { count += 1 }
+    }
+    let out: str = ""
+    for _ in 0..count { out.push("`") }
+    out
+}
+
+/// Whether code needs a space inside its signs: it touches them with a back tick, or has a space at both ends that
+/// reading would take for padding.
+priv fn needs_pad(inside: str) -> bool {
+    if inside.is_empty() { return false }
+    let (first, last) = (inside.byte(0), inside.byte(inside.len() - 1))
+    first == '`' || last == '`' || (first == ' ' && last == ' ' && !inside.trim_view().is_empty())
+}
+
+priv fn shown_of(line: Line) -> str {
+    let s: str = ""
+    for g in line.glyphs { s.push(g.shown) }
+    s
+}
+
+/// Whether `out` reads as `want`, with every letter where it was put: in `***` it matters which star is the letter.
+priv fn reads_back(out: str, want: str, at: Vec<(u64, u64)>) -> bool {
+    if read_inline(out, 0, out.len(), 0).0.plain != want { return false }
+    let read = glyphs(out, 0, out.len())
+    if read.glyphs.len() != at.len() { return false }
+    for i in 0..at.len() { if read.glyphs[i].from < at[i].0 || read.glyphs[i].to != at[i].1 { return false } }
+    true
+}
+
+/// The line with a backslash before every sign that was meant as a letter. `bare` drops the styles first.
+priv fn escaped(line: Line, bare: bool) -> Line {
+    let safe = Line { glyphs: [g.clone() for g in line.glyphs], links: [(l.0.clone(), l.1.clone()) for l in line.links] }
+    for g in mut safe.glyphs {
+        if bare {
+            g.bits = g.bits & LINK
+            // A bare address is read from the letters themselves; there are no signs to keep.
+            if g.link > 0 && line.links[g.link - 1].0.is_empty() {
+                g.bits = 0
+                g.link = 0
+            }
+        }
+        if takes_no_signs(line, g.link) { continue }
+        // `_` signs have rules about words that `*` does not.
+        g.under_bold = false
+        g.under_italic = false
+        // An entity or an old backslash is not kept: the letter is written afresh.
+        if g.shown != "\n" { g.raw = g.shown.clone() }
+        if g.bits & VERBATIM == 0 && g.raw.len() == 1 && (g.raw == "*" || g.raw == "_" || g.raw == "~" || g.raw == "=" || g.raw == "`" || g.raw == "[" || g.raw == "]" || g.raw == "$$" || g.raw == "<" || g.raw == "&" || g.raw == "\\") { g.raw = "\\${g.raw}" }
+    }
+    // `!` in front of a link would make it a picture.
+    for i in 1..safe.glyphs.len() {
+        if safe.glyphs[i].link != 0 && safe.glyphs[i - 1].link == 0 && safe.glyphs[i - 1].raw == "!" { safe.glyphs[i - 1].raw = "\\!" }
+    }
+    safe
+}
+
+/// Writes letters back as Markdown, and says where the bytes of each letter went. Signs that would now be read as
+/// Markdown, though they were meant as letters, get a backslash.
+pub fn serialize(line: Line) -> (str, Vec<(u64, u64)>) {
+    let at: Vec<(u64, u64)> = []
+    let out = write_line(line, mut at)
+    let want = shown_of(line)
+    // Each try gives up a little more: where one pair crosses another a space can end up just inside a sign, so then
+    // spaces carry none; and words matter more than their looks, so at last no letter carries any.
+    for pass in 0..3u64 {
+        if reads_back(out, want, at) { break }
+        out = write_line(escaped(line, pass == 2), mut at, pass > 0)
+    }
+    (out, move at)
+}

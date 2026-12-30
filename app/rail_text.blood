@@ -1,0 +1,137 @@
+/// Reading Markdown for lists: to-dos, plain words and excerpts.
+namespace surkh
+
+/// One checklist line with words in it.
+@derive(Eq, Show)
+pub struct Task { line: u64, done: bool, text: str }
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Where the `[` of a task line stands: after `-`, `+`, `*` or a number, and before the words.
+priv fn box_at(line: str) -> Option<u64> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && space(line.byte(i)) { i += 1 }
+    if i >= n { return .None }
+    let b = line.byte(i)
+    if b == '-' || b == '+' || b == '*' {
+        i += 1
+    } else {
+        let from = i
+        while i < n && digit(line.byte(i)) { i += 1 }
+        if i == from || i >= n || (line.byte(i) != '.' && line.byte(i) != ')') { return .None }
+        i += 1
+    }
+    let gap = i
+    while i < n && space(line.byte(i)) { i += 1 }
+    if i == gap || i + 2 >= n || line.byte(i) != '[' || line.byte(i + 2) != ']' { return .None }
+    let mark = line.byte(i + 1)
+    if mark != ' ' && mark != 'x' && mark != 'X' { return .None }
+    .Some(i)
+}
+
+/// Takes the pairs of `sign` away and keeps what is between them.
+priv fn without_pairs(text: str, sign: str) -> str {
+    let parts = text.split(sign)
+    if parts.len() < 3 { return text.clone() }
+    let out = ""
+    // An odd sign at the end has no partner and stays.
+    let paired = if parts.len() % 2 == 1 { parts.len() } else { parts.len() - 1 }
+    for i in 0..parts.len() {
+        if i >= paired { out.push(sign) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// `[words](address)` read as `words`.
+priv fn without_links(text: str) -> str {
+    let parts = text.split("](")
+    if parts.len() < 2 { return text.clone() }
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let rest = parts[i].clone()
+        let close = rest.split(")")
+        let open = out.split("[")
+        if close.len() < 2 || open.len() < 2 {
+            out.push("](")
+            out.push(rest)
+            continue
+        }
+        let kept = open[0].clone()
+        for k in 1..open.len() {
+            if k + 1 < open.len() { kept.push("[") }
+            kept.push(open[k])
+        }
+        out = kept
+        out.push(rest[close[0].len() + 1..])
+    }
+    out
+}
+
+/// Inline Markdown read as plain words.
+pub fn plain_words(text: str) -> str {
+    let s = without_links(text)
+    for tag in ["<u>", "</u>", "<mark>", "</mark>", "</span>"] { s = s.replace(tag, "") }
+    for sign in ["**", "~~", "==", "`", "*"] { s = without_pairs(s, sign) }
+    s.trim()
+}
+
+/// Checklist lines with words in them. Code blocks are examples, not tasks.
+pub fn tasks_in(markdown: str) -> Vec<Task> {
+    let out: Vec<Task> = []
+    // Most pages have no box at all.
+    if !markdown.contains("[") { return out }
+    let fenced = false
+    let lines = markdown.split("\n")
+    for n in 0..lines.len() {
+        let line = lines[n].clone()
+        let start = line.trim()
+        if start.starts_with("```") || start.starts_with("~~~") { fenced = !fenced }
+        if fenced { continue }
+        let .Some(at) = box_at(line) else { continue }
+        let words = plain_words(line[at + 3..].clone())
+        if words.is_empty() { continue }
+        out.push(Task { line: n, done: line.byte(at + 1) != ' ', text: words })
+    }
+    out
+}
+
+/// The byte of `markdown` that holds the tick of the task on line `line`, and whether it is ticked.
+pub fn tick_at(markdown: str, line: u64) -> Option<(u64, bool)> {
+    let lines = markdown.split("\n")
+    if line >= lines.len() { return .None }
+    let from: u64 = 0
+    for i in 0..line { from += lines[i].len() + 1 }
+    let at = box_at(lines[line]) ?? return .None
+    .Some((from + at + 1, lines[line].byte(at + 1) != ' '))
+}
+
+/// A line without the signs that make it a heading, a quote, a list item or a task.
+priv fn without_block_signs(line: str) -> str {
+    let s = line.trim()
+    if box_at(s) is .Some(at) { return s[at + 3..].trim() }
+    for sign in ["###### ", "##### ", "#### ", "### ", "## ", "# ", "> ", "- ", "* ", "+ "] {
+        if s.starts_with(sign) { return s[sign.len()..].trim() }
+    }
+    s
+}
+
+/// The first line of `text` that holds `needle`, as plain words, cut so that the match is near its start.
+/// `needle` is already in lower case.
+pub fn excerpt(text: str, needle: str) -> Option<str> {
+    if needle.is_empty() || !std.text.lower(text).contains(needle) { return .None }
+    for line in text.split("\n") {
+        if !std.text.lower(line).contains(needle) { continue }
+        let words = plain_words(without_block_signs(line))
+        let low = std.text.lower(words)
+        let at = low.split(needle)[0].len()
+        if at <= 30 || at >= low.len() || low.len() != words.len() { return .Some(words) }
+        let from = at - 24
+        while from < words.len() && !words.is_char_boundary(from) { from += 1 }
+        return .Some("…${words[from..]}")
+    }
+    .None
+}

@@ -1,0 +1,116 @@
+/// What features ask about the text on screen, and how they change it. Points and rectangles are in window coordinates.
+/// Geometry is that of the last layout.
+namespace surkh
+
+/// A block on screen: its index in `s.pane.reader.page.note.blocks`, and the first row that shows it.
+@derive(Copy, Eq, Show)
+pub struct BlockHit { block: u64, row: u64 }
+
+/// The top left corner of the main area, below the bar. Add it to what is drawn in the main area.
+pub fn State.main_origin(s: State) -> (f32, f32) { (s.side_width(), s.look.space.bar) }
+
+/// Where an event of the main area happened.
+pub fn window_point(e: ui.InputEvent) -> (f32, f32) { (e.rect.x + e.x, e.rect.y + e.y) }
+
+/// How far down the window the top of row `at` is.
+priv fn State.row_top(s: State, at: u64) -> f32 {
+    s.look.space.bar + ui.engine.points(s.pane.reader.list.rows.top(at) - s.pane.reader.list.offset())
+}
+
+/// The block at height `y`, counting the gap above a block as part of it.
+pub fn State.block_at(s: State, y: f32) -> Option<BlockHit> {
+    let r = s.pane.reader
+    if s.screen != .Page || r.rows.is_empty() { return .None }
+    let down = y - s.look.space.bar + ui.engine.points(r.list.offset())
+    if down < r.head { return .None }
+    let row = r.list.rows.seek(ui.engine.units(down)).row
+    if row >= r.rows.len() { return .None }
+    let block = r.rows[row].block
+    let first = row
+    while first > 0 && r.rows[first - 1].block == block { first -= 1 }
+    .Some(BlockHit { block, row: first })
+}
+
+/// The bytes of the page's text that a block on screen stands for.
+pub fn State.block_range(s: State, block: u64) -> (u64, u64) {
+    let b = s.pane.reader.page.note.blocks.get_view(block) ?? return (0, 0)
+    (b.start, b.end)
+}
+
+pub fn State.block_rect(s: State, block: u64) -> Option<ui.Rect> {
+    let r = s.pane.reader
+    if s.screen != .Page { return .None }
+    let first = r.rows.find_index() { row => row.block == block } ?? return .None
+    let last = first
+    while last + 1 < r.rows.len() && r.rows[last + 1].block == block { last += 1 }
+    let b = r.page.note.blocks.get_view(block) ?? return .None
+    let (left, right) = r.sides(b, s.look)
+    let (col, width) = s.column()
+    let top = s.row_top(first) + r.rows[first].above
+    let end = r.rows[last]
+    let bottom = s.row_top(last) + end.above + end.pad_top + end.pad_bottom + (if end.tall > 0.0 { end.tall } else { s.look.text.body.line })
+    .Some(ui.Rect { x: s.side_width() + col + left, y: top, w: width - left - right, h: bottom - top })
+}
+
+priv fn State.on_screen(s: State, m: Mark) -> ui.Rect {
+    let (col, _) = s.column()
+    ui.Rect { x: s.side_width() + col + m.at.x, y: s.row_top(m.row) + m.at.y, w: m.at.w, h: m.at.h }
+}
+
+/// The cursor's rectangle, while it is in the text.
+pub fn State.caret_rect(s: State) -> Option<ui.Rect> {
+    let m = s.pane.reader.caret ?? return .None
+    .Some(s.on_screen(m))
+}
+
+/// The rectangles of the chosen text, one for each line on screen.
+pub fn State.selection_rects(s: State) -> Vec<ui.Rect> { [s.on_screen(m) for m in s.pane.reader.glow] }
+
+/// The open page's text, as the draft has it.
+pub fn State.text(s: State) -> str {
+    let i = s.open_draft() ?? return ""
+    s.drafts[i].doc.to_str()
+}
+
+/// The chosen bytes, lower end first. Both are the cursor when nothing is chosen.
+pub fn State.selection(s: State) -> (u64, u64) {
+    let i = s.open_draft() ?? return (0, 0)
+    (s.drafts[i].low(), s.drafts[i].high())
+}
+
+/// Replaces bytes `from..to` of the open page as one step of undo. The cursor stays at its words.
+pub fn State.replace(mut s: State, from: u64, to: u64, text: str) {
+    let i = s.open_draft() ?? return
+    let src = s.drafts[i].text()
+    let a = ui.doc.boundary(src, from, .Before)
+    let b = ui.doc.boundary(src, std.num.max(to, a), .After)
+    s.drafts[i].swap(a, b, text)
+    s.store_draft(i)
+    s.show_draft(i)
+}
+
+/// Puts the cursor at `caret` and chooses from `anchor`. Also give the text the keyboard with
+/// `cmds.focus(s.note_field())` if it may not have it.
+pub fn State.select(mut s: State, anchor: u64, caret: u64) {
+    let i = s.open_draft() ?? return
+    s.pane.editing = true
+    s.drafts[i].go(anchor, false)
+    s.drafts[i].go(caret, true)
+    s.drafts[i].wish_x = .None
+    s.show_draft(i)
+}
+
+/// What stands for a page's icon. A plain page has the name of a drawn icon there.
+pub fn page_glyph(icon: str) -> str {
+    if icon.is_empty() || std.text.is_ascii_alnum(icon.byte(0)) { "📄" } else { icon.clone() }
+}
+
+/// A click that asks for a menu: with Control held, or with the right button, which Blood's Mac window does not send
+/// yet (only `--play`'s `rclick` does).
+pub fn is_menu_click(e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Down { button: .Right, .. } => true
+        .Down { button: .Left, .. } => e.mods.ctrl
+        _ => false
+    }
+}

@@ -1,0 +1,221 @@
+/// Popovers: a box at window coordinates that stays inside the window, and the list menu made with it.
+namespace kit
+
+/// The room kept to the window's edges, and between a popover and what it belongs to.
+const MARGIN: f32 = 8.0
+const GAP: f32 = 4.0
+/// Under this much room on both sides a popover covers its anchor instead of being squeezed beside it.
+const LEAST: f32 = 160.0
+
+/// Where a popover of `width` by `height` goes for `anchor`: below it, left edges level; above when only there is
+/// room; on the larger side and cut to fit when neither has; shifted left to stay in the window.
+pub fn place(anchor: ui.Rect, width: f32, height: f32, window: ui.Size) -> ui.Rect {
+    let w = std.num.max(std.num.min(width, window.w - 2.0 * MARGIN), 0.0)
+    let h = std.num.max(std.num.min(height, window.h - 2.0 * MARGIN), 0.0)
+    let below = anchor.y + anchor.h + GAP
+    let under = window.h - MARGIN - below
+    let over = anchor.y - GAP - MARGIN
+    let x = std.num.max(std.num.min(anchor.x, window.w - MARGIN - w), MARGIN)
+    let (y, tall) = if h <= under {
+        (below, h)
+    } else if h <= over {
+        (anchor.y - GAP - h, h)
+    } else if std.num.max(under, over) < std.num.min(h, LEAST) {
+        (window.h - MARGIN - h, h)
+    } else if under >= over {
+        (below, under)
+    } else {
+        (MARGIN, over)
+    }
+    ui.Rect { x, y: std.num.max(y, MARGIN), w, h: tall }
+}
+
+/// A box of `width` by `height` for `anchor` (in window coordinates), with `body` inside. A press outside and
+/// Escape send `close`. Call it last in the window's root stack.
+pub fn popover<M: std.Clone>(
+    mut v: ui.View<M>, key: str, anchor: ui.Rect, width: f32, height: f32, window: ui.Size, look: Look, move close: M,
+    body: |mut ui.View<M>| -> (),
+) {
+    let veil = open_veil(mut v, key, place(anchor, width, height, window), close.clone())
+    let box = open_box(mut v, place(anchor, width, height, window), look)
+    body(mut v)
+    v.end(move box)
+    end_veil(mut v, move veil, move close)
+}
+
+priv fn open_veil<M>(mut v: ui.View<M>, key: str, at: ui.Rect, move close: M) -> ui.Group {
+    let style = v.style(ui.Style { overlay: true })
+    let group = v.open_col(key, ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y }, style })
+    v.key(.Escape, ui.Mods {}, move close)
+    group
+}
+
+priv fn open_box<M>(mut v: ui.View<M>, at: ui.Rect, look: Look) -> ui.Group {
+    let style = v.style(ui.Style {
+        radius: 9.0, bg: .Some(look.surface), border_w: 1.0, border: .Some(look.line)
+        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: look.shadow.a, clip_children: true
+    })
+    v.open_col("box", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), style })
+}
+
+priv fn end_veil<M>(mut v: ui.View<M>, move veil: ui.Group, move close: M) {
+    // A press in the box stays there; one beside it reaches the veil and closes.
+    v.on_input() { move e => match e.kind { .Down { .. } => .Take, _ => .Pass } }
+    v.end(move veil)
+    v.on_click(move close)
+}
+
+@derive(Copy, Eq)
+pub enum ItemKind { Choice, Separator, Heading }
+
+/// One line of a menu. A choice without a message cannot be pressed.
+pub struct Item<M> {
+    text: str = ""
+    kind: ItemKind = .Choice
+    icon: Option<Icon> = .None
+    /// Said at the right, for a shortcut.
+    hint: str = ""
+    /// A square of this colour in the icon's place.
+    swatch: Option<ui.Color> = .None
+    danger: bool = false
+    checked: bool = false
+    disabled: bool = false
+    msg: Option<M> = .None
+}
+
+pub fn item<M>(text: str, move msg: M) -> Item<M> { Item { text: text.clone(), msg: .Some(move msg) } }
+pub fn separator<M>() -> Item<M> { Item { kind: .Separator } }
+pub fn heading<M>(text: str) -> Item<M> { Item { text: text.clone(), kind: .Heading } }
+
+/// The text field on top of a menu, and what its keys send.
+pub struct Filter<M> {
+    value: str
+    placeholder: str
+    typed: fn(move str) -> M
+    up: M
+    down: M
+    enter: M
+}
+
+const ROW: f32 = CONTROL
+const RULE: f32 = 9.0
+const HEADING: f32 = 26.0
+const FILTER: f32 = 38.0
+const PAD: f32 = 5.0
+
+priv fn line_height(kind: ItemKind) -> f32 {
+    match kind { .Choice => ROW, .Separator => RULE, .Heading => HEADING }
+}
+
+/// The height a menu of `items` would like to have.
+pub fn menu_height<M>(items: Vec<Item<M>>, filtered: bool) -> f32 {
+    let h: f32 = 2.0 * PAD + 2.0
+    if filtered { h += FILTER }
+    for i in items { h += line_height(i.kind) }
+    h
+}
+
+/// The line the keyboard goes to from `from`, one `down` or up, round the ends, past separators, headings and
+/// disabled lines. `from` is returned when there is nowhere to go.
+pub fn next_item<M>(items: Vec<Item<M>>, from: Option<u64>, down: bool) -> Option<u64> {
+    let n = items.len()
+    if n == 0 { return .None }
+    let at = from ?? if down { n - 1 } else { 0u64 }
+    for step in 1..=n {
+        let i = if down { (at + step) % n } else { (at + n - step) % n }
+        if items[i].kind == .Choice && !items[i].disabled { return .Some(i) }
+    }
+    from
+}
+
+/// The first line to show so that line `chosen` is seen in a list `room` high.
+priv fn first_shown<M>(items: Vec<Item<M>>, chosen: Option<u64>, room: f32) -> u64 {
+    let .Some(c) = chosen else { return 0 }
+    if c >= items.len() { return 0 }
+    let used: f32 = 0.0
+    let i = c + 1
+    while i > 0 {
+        used += line_height(items[i - 1].kind)
+        if used > room { break }
+        i -= 1
+    }
+    std.num.min(i, c)
+}
+
+/// The identity of the filter field of the menu `key` declared inside `parent`, for `cmds.focus` when it opens.
+pub fn filter_id(parent: ui.Id, key: str) -> ui.Id { field_id(parent.child(key).child("box").child("menu").child("top"), "filter") }
+
+/// A list menu for `anchor`. `chosen` is the line lit for the keyboard, an index into `items` (see `next_item`).
+/// A list higher than the window scrolls. A press outside and Escape send `close`. Call it last in the window's
+/// root stack.
+pub fn menu<M: std.Clone + std.Storable>(
+    mut v: ui.View<M>, key: str, anchor: ui.Rect, width: f32, window: ui.Size, look: Look, move items: Vec<Item<M>>,
+    chosen: Option<u64>, move filter: Option<Filter<M>>, move close: M,
+) {
+    let filtered = filter is .Some(_)
+    let height = menu_height(items, filtered)
+    let room = place(anchor, width, height, window).h - 2.0 * PAD - 2.0 - if filtered { FILTER } else { 0.0 }
+    let inner = std.num.min(width, window.w - 2.0 * MARGIN) - 2.0 * PAD - 2.0
+    let first = first_shown(items, chosen, room)
+    let leads = items.any() { i => i.icon is .Some(_) || i.swatch is .Some(_) }
+    let at = place(anchor, width, height, window)
+    let veil = open_veil(mut v, key, at, close.clone())
+    let box = open_box(mut v, at, look)
+    let list = v.open_col("menu", ui.Box { h: .Fill, pad: ui.Insets.all(PAD + 1.0) })
+    if filter is .Some(f) {
+        let keys = FieldKeys {
+            enter: .Some(f.enter.clone()), escape: .Some(close.clone()), up: .Some(f.up.clone()), down: .Some(f.down.clone())
+        }
+        let top = v.open_col("top", ui.Box { h: .Fixed(FILTER) })
+        let typed = f.typed
+        field(mut v, "filter", f.placeholder, f.value, .Fill, CONTROL + 2.0, true, look, move keys) { move text => typed(move text) }
+        v.end(move top)
+    }
+    // The scroll starts again at the top when the keyboard moves the first line.
+    let lines = v.open_scroll("list@$first", ui.Box { h: .Fill })
+    for i in first..items.len() {
+        draw_item(mut v, items[i], i, chosen == .Some(i), leads, inner, look)
+    }
+    v.end(move lines)
+    v.end(move list)
+    v.end(move box)
+    end_veil(mut v, move veil, move close)
+}
+
+priv fn draw_item<M: std.Clone>(mut v: ui.View<M>, it: Item<M>, i: u64, lit: bool, leads: bool, w: f32, look: Look) {
+    match it.kind {
+        .Separator => {
+            v.stack_ix(i, ui.Box { h: .Fixed(RULE) }) { mut v => divider(mut v, 4.0, 4.0, w - 8.0, look) }
+        }
+        .Heading => {
+            v.stack_ix(i, ui.Box { h: .Fixed(HEADING) }) { mut v =>
+                label(mut v, it.text, 9.0, 3.0, w - 18.0, HEADING - 3.0, SMALL, look.muted, look.body, .Left)
+            }
+        }
+        .Choice => {
+            let pressable = !it.disabled && it.msg is .Some(_)
+            let style = v.style(ui.Style {
+                radius: 5.0
+                bg: if lit && pressable { .Some(look.hover) } else { .None }
+                hover_bg: if pressable { .Some(look.hover) } else { .None }
+                opacity: if it.disabled { 0.4 } else { 1.0 }
+            })
+            v.stack_ix(i, ui.Box { h: .Fixed(ROW), style }) { mut v =>
+                let ink = if it.danger { accent_ink(look) } else { look.ink }
+                let left: f32 = if leads { 34.0 } else { 9.0 }
+                let right: f32 = if it.checked { 30.0 } else { 9.0 }
+                let hint = if it.hint.is_empty() { 0.0 } else { std.f32.ceil(text_width(mut v, it.hint, SMALL, look.body)) + 2.0 }
+                if it.swatch is .Some(c) {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 10.0, y: 8.0, w: 14.0, h: 14.0 }, fill: c, radius: 4.0, border_w: 1.0, border_color: look.line })
+                }
+                label(mut v, it.text, left, 0.0, w - left - right - if hint > 0.0 { hint + 10.0 } else { 0.0 }, ROW, TEXT, ink, look.body, .Left)
+                if hint > 0.0 { label(mut v, it.hint, w - right - hint, 0.0, hint, ROW, SMALL, look.muted, look.body, .Right) }
+                if it.icon is .Some(which) && it.swatch is .None {
+                    icon(mut v, which, 9.0, 7.0, 16.0, if it.danger { ink } else { look.soft }, STROKE)
+                }
+                if it.checked { icon(mut v, .Check, w - 24.0, 7.0, 16.0, ink, STROKE) }
+            }
+            if pressable && it.msg is .Some(m) { press(mut v, it.text, m.clone()) } else { v.describe(ui.DISABLED, it.text) }
+        }
+    }
+}
